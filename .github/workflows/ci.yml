@@ -253,6 +253,10 @@ jobs:
       - name: Test
         run: pnpm -r exec vitest run --coverage
 
+      # The package suites above do not include scripts/.
+      - name: Check contract event docs
+        run: pnpm exec vitest run scripts/event-schema-doc.test.mjs
+
       - name: Upload coverage summaries
         if: always()
         uses: actions/upload-artifact@v7

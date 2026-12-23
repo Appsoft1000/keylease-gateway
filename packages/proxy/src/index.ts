@@ -58,6 +58,7 @@ import {
   drainProxyServer,
   KNOWN_HTTP_METHODS,
   type ResolvedCorsOptions,
+  setProxyCors,
 } from './server.js';
 import { LeaseVerifier, type LeaseStateProvider } from './verifier.js';
 import { OnChainQuota, QuotaCapacityWarning, type QuotaSink } from './quota.js';
