@@ -18,6 +18,11 @@ packages and workspace remain at `0.1.0`.
 
 ### Added
 
+- `keylease env` now backs up an existing target file to `<file>.bak` (mode
+  `0600`) before it rewrites the file, including `--unset` rewrites; missing or
+  unchanged files do not create a backup (#244).
+- Tests for the pnpm advisory tracking script that converts high and critical
+  audit results into the weekly GitHub tracking issue (#368).
 - `KEYLEASE_ALLOWED_METHODS` (default `GET,POST,PUT,PATCH,DELETE`) restricts the HTTP
   methods the proxy forwards. Any other method gets `405 method_not_allowed` with
   an `Allow` header before the token is verified, so it never spends a lease call;

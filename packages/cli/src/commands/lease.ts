@@ -224,6 +224,9 @@ export interface EnvDeps {
   now?: () => number;
 }
 
+/** Suffix appended to the target env path for the pre-rewrite backup. */
+export const ENV_BACKUP_SUFFIX = '.bak';
+
 export type QuoteClient = Pick<SorobanClient, 'quote'> &
   Partial<Pick<SorobanClient, 'listServices' | 'getService'>>;
 
@@ -861,12 +864,30 @@ function isMissingFileError(error: unknown): boolean {
   );
 }
 
+/**
+ * Copies the previous env file text to `<file>.bak` before a rewrite. The
+ * backup holds the same bearer tokens as the original, so it is restricted to
+ * 0600 as well (best effort where chmod is unsupported).
+ */
+async function backupEnvFile(
+  path: string,
+  contents: string,
+  write: (path: string, contents: string) => Promise<void>,
+  chmodFile: (path: string, mode: number) => Promise<void>,
+): Promise<string> {
+  const backupPath = `${path}${ENV_BACKUP_SUFFIX}`;
+  await write(backupPath, contents);
+  await restrictEnvFile(backupPath, chmodFile);
+  return backupPath;
+}
+
 /** `keylease env --unset [--file .env]`: strips the managed keys from `file`. */
 async function unsetEnvCommand(
   args: EnvArgs,
   io: CliIo,
   read: (path: string) => Promise<string>,
   write: (path: string, contents: string) => Promise<void>,
+  chmodFile: (path: string, mode: number) => Promise<void>,
 ): Promise<number> {
   let existing: string;
   try {
@@ -877,18 +898,33 @@ async function unsetEnvCommand(
   }
 
   const { text, removed } = unsetEnv(existing);
+  let backupPath: string | undefined;
   // Only rewrite when something changed, so a missing file is never created.
   if (removed.length > 0) {
+    if (existing.length > 0) {
+      backupPath = await backupEnvFile(args.file, existing, write, chmodFile);
+    }
     await write(args.file, text);
   }
 
   if (args.json) {
-    io.out(JSON.stringify({ file: args.file, removed }, null, 2));
+    io.out(
+      JSON.stringify(
+        {
+          file: args.file,
+          removed,
+          ...(backupPath === undefined ? {} : { backup: backupPath }),
+        },
+        null,
+        2,
+      ),
+    );
   } else if (removed.length === 0) {
     io.out(`No KeyLease keys found in ${args.file}`);
   } else {
     io.out(`Removed ${removed.length} keys from ${args.file}`);
     io.out(`  ${removed.join(', ')}`);
+    if (backupPath !== undefined) io.out(`  backup     : ${backupPath}`);
   }
   return 0;
 }
@@ -978,8 +1014,9 @@ export async function envCommand(
   const read = deps.readFile ?? ((path: string) => readFile(path, 'utf8'));
   const write =
     deps.writeFile ?? ((path: string, contents: string) => writeFile(path, contents, { mode: 0o600 }));
+  const chmodFile = deps.chmod ?? ((path: string, mode: number) => chmod(path, mode));
   if (args.unset) {
-    return unsetEnvCommand(args, io, read, write);
+    return unsetEnvCommand(args, io, read, write, chmodFile);
   }
 
   const now = deps.now ?? (() => Date.now());
@@ -1005,7 +1042,6 @@ export async function envCommand(
     return 1;
   }
 
-  const chmodFile = deps.chmod ?? ((path: string, mode: number) => chmod(path, mode));
   const targetInfo = await stat(args.file).catch(() => null);
   if (targetInfo?.isDirectory()) {
     throw new CliError(
@@ -1018,11 +1054,20 @@ export async function envCommand(
   // Tighten permissions on the read path too, in case the file already exists
   // wider than 0600 before new secrets are merged into it.
   await restrictEnvFile(args.file, chmodFile);
-  const existing = await read(args.file).catch(() => '');
+  let existing = '';
+  try {
+    existing = await read(args.file);
+  } catch {
+    // A missing target starts from an empty file.
+  }
   const merged = mergeEnv(existing, entries, { export: args.export === true });
   const unchanged = existing === merged;
+  let backupPath: string | undefined;
   if (!unchanged) {
     await mkdir(dirname(args.file), { recursive: true });
+    if (existing.length > 0) {
+      backupPath = await backupEnvFile(args.file, existing, write, chmodFile);
+    }
     await write(args.file, merged);
   }
   // Keep the permission check active even when the content is unchanged.
@@ -1030,12 +1075,24 @@ export async function envCommand(
 
   const keys = Object.keys(entries);
   if (args.json) {
-    io.out(JSON.stringify({ file: args.file, keys, changed: !unchanged }, null, 2));
+    io.out(
+      JSON.stringify(
+        {
+          file: args.file,
+          keys,
+          changed: !unchanged,
+          ...(backupPath === undefined ? {} : { backup: backupPath }),
+        },
+        null,
+        2,
+      ),
+    );
   } else if (unchanged) {
     if (!args.quiet) io.out(`${args.file} unchanged`);
   } else {
     io.out(`Wrote ${keys.length} keys to ${args.file}`);
     io.out(`  ${keys.join(', ')}`);
+    if (backupPath !== undefined) io.out(`  backup     : ${backupPath}`);
   }
   return 0;
 }
