@@ -18,6 +18,9 @@ packages and workspace remain at `0.1.0`.
 
 ### Added
 
+- `docs/event-schema.md`: topics, data payload and trigger of every contract
+  event, the current event version and a Stellar SDK decoding example. CI fails
+  when the page and the contract source disagree (#288).
 - `KEYLEASE_ALLOWED_METHODS` (default `GET,POST,PUT,PATCH,DELETE`) restricts the HTTP
   methods the proxy forwards. Any other method gets `405 method_not_allowed` with
   an `Allow` header before the token is verified, so it never spends a lease call;
@@ -101,6 +104,7 @@ packages and workspace remain at `0.1.0`.
 
 ### Changed
 
+- `pnpm lint` runs ESLint with `--max-warnings 0`, locally and in CI (#291).
 - `contracts/keylease-core` is bumped from `0.2.0` to `0.3.0` because the new
   entry point and event are additive ABI changes. No release tag is created by
   this change.
@@ -111,6 +115,11 @@ packages and workspace remain at `0.1.0`.
 
 ### Fixed
 
+- `@keylease/proxy` compiles again: the `SIGHUP` CORS reload used
+  `setProxyCors` without importing it and reassigned a constant.
+- `keylease help` lists `register-service`, `--price` and `--poll-interval`.
+- The README event catalogue no longer lists a schema version on every payload or
+  a `lease_extended` event; the contract source has neither.
 - Fix the compiled session-store error constructor so first acquisition can
   create its private session file; exercise the built artifact in regression tests.
 - Restore bounds, service-index helpers, pause/admin-event definitions and
