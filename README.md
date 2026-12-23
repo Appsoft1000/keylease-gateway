@@ -759,6 +759,13 @@ KEYLEASE_LEASE_ID=...
 This ensures that stale or duplicate exported tokens cannot accidentally shadow
 the active lease credentials in shells that process both lines.
 
+Before `keylease env` rewrites an existing file, it copies the previous contents
+to `<file>.bak` (for example `.env.bak`) and restricts the copy to `0600` too.
+A missing target file and an unchanged file do not create a backup. The
+`--unset` rewrite follows the same rule, and each rewrite replaces the previous
+backup. The backup path is printed in the human output and included as `backup`
+when the field is available in `--json` output.
+
 To clean up after a lease expires, run `keylease env --unset [--file .env]`. It
 removes every key `keylease env` writes (`KEYLEASE_SERVICE`, `KEYLEASE_LEASE_ID`,
 `KEYLEASE_CONSUMER`, `KEYLEASE_SESSION_TOKEN`, `KEYLEASE_CALLS_LIMIT`,
@@ -885,7 +892,8 @@ An unknown shell exits with a usage error listing `bash`, `zsh` and `fish`.
 
 `env` contains a bearer token for a paid lease, so it always leaves the target
 file at `0600` (owner read/write). This applies when the file is created and
-when an existing `.env` with wider permissions is updated; on platforms without
+when an existing `.env` with wider permissions is updated; the `<file>.bak`
+backup written before a rewrite gets the same `0600` mode. On platforms without
 POSIX modes (e.g. Windows) the chmod is skipped and the command still succeeds.
 
 `keylease whoami` answers "which network and contract is this terminal pointed
