@@ -13,9 +13,11 @@ permissions:
 env:
   CI_NODE_VERSION: "22"
 
+# Cancel superseded PR runs only: push-to-main (and merge-queue) runs must
+# never be cancelled mid-flight, so cancel-in-progress keys off the event.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   lockfile-policy:
