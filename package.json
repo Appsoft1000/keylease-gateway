@@ -21,7 +21,8 @@
     "contract:build": "cd contracts/keylease-core && stellar contract build",
     "contract:test": "cd contracts/keylease-core && cargo test",
     "test:e2e": "node scripts/test-e2e.mjs",
-    "deploy:testnet": "node packages/cli/scripts/deploy-testnet.mjs"
+    "deploy:testnet": "node packages/cli/scripts/deploy-testnet.mjs",
+    "check:markdown": "node scripts/check-markdown.mjs"
   },
   "devDependencies": {
     "@commitlint/cli": "21.3.0",
