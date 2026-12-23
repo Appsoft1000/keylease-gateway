@@ -18,6 +18,13 @@ packages and workspace remain at `0.1.0`.
 
 ### Added
 
+- Docs CI now runs `scripts/check-markdown.mjs` (no new dependency), validating
+  markdown table row/separator widths, fenced code blocks, relative links and
+  trailing whitespace in `README.md` and `docs/` with `file:line` reports
+  (#299). CI concurrency now cancels superseded pull-request runs only, keyed
+  by workflow and PR number, so push-to-main runs are never cancelled
+  mid-flight (#294).
+
 - `KEYLEASE_ALLOWED_METHODS` (default `GET,POST,PUT,PATCH,DELETE`) restricts the HTTP
   methods the proxy forwards. Any other method gets `405 method_not_allowed` with
   an `Allow` header before the token is verified, so it never spends a lease call;
