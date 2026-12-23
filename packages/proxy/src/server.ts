@@ -831,7 +831,7 @@ export function setProxyCors(app: FastifyInstance, next: CorsOptions): void {
 export function buildProxyServer(options: ProxyOptions): FastifyInstance {
   const { verifier, upstream } = options;
   const fetchImpl: typeof fetch = options.fetchImpl ?? globalThis.fetch;
-  const cors = normalizeCors(options.cors);
+  let cors = normalizeCors(options.cors);
   const acceptedMethods = resolveAcceptedMethods(options.allowedMethods);
   const allowHeader = KNOWN_HTTP_METHODS.filter((method) => acceptedMethods.has(method)).join(', ');
   const forwardHeaders = options.forwardHeaders;

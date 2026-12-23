@@ -759,6 +759,13 @@ KEYLEASE_LEASE_ID=...
 This ensures that stale or duplicate exported tokens cannot accidentally shadow
 the active lease credentials in shells that process both lines.
 
+Before `keylease env` rewrites an existing file, it copies the previous contents
+to `<file>.bak` (for example `.env.bak`) and restricts the copy to `0600` too.
+A missing target file and an unchanged file do not create a backup. The
+`--unset` rewrite follows the same rule, and each rewrite replaces the previous
+backup. The backup path is printed in the human output and included as `backup`
+when the field is available in `--json` output.
+
 To clean up after a lease expires, run `keylease env --unset [--file .env]`. It
 removes every key `keylease env` writes (`KEYLEASE_SERVICE`, `KEYLEASE_LEASE_ID`,
 `KEYLEASE_CONSUMER`, `KEYLEASE_SESSION_TOKEN`, `KEYLEASE_CALLS_LIMIT`,
@@ -885,7 +892,8 @@ An unknown shell exits with a usage error listing `bash`, `zsh` and `fish`.
 
 `env` contains a bearer token for a paid lease, so it always leaves the target
 file at `0600` (owner read/write). This applies when the file is created and
-when an existing `.env` with wider permissions is updated; on platforms without
+when an existing `.env` with wider permissions is updated; the `<file>.bak`
+backup written before a rewrite gets the same `0600` mode. On platforms without
 POSIX modes (e.g. Windows) the chmod is skipped and the command still succeeds.
 
 `keylease whoami` answers "which network and contract is this terminal pointed
@@ -1063,31 +1071,15 @@ and on reads: `load_config`, `load_service` and `load_lease` extend the entry
 when its TTL falls below `MIN_TTL`, so a lease that is only ever simulated or
 read stays alive. `extend_ttl` is a no-op above the threshold, so the hot read
 path costs one storage access and no write.
-Events: `init`, `gateway`, `gateway_proposed`, `gateway_changed`,
-`admin_proposed`, `admin_changed`,
-`service_registered`, `lease_created`, `calls_committed`, `lease_revoked`,
-`lease_settled`, `contract_updated`.
-`service_registered`, `lease_created`, `lease_extended`, `calls_committed`,
-`lease_revoked`, `lease_settled`. `lease_extended` keeps the
-`(lease_extended, consumer, lease_id)` topics and publishes
-`(extra_calls, extra_duration, amount)` so indexers can price the top-up without
-a second read.
 
 ### Event catalogue
 
-All contract events are emitted through centralized helpers with `SCHEMA_VERSION = 1` as the first field of the data payload:
-
-| Event | Topics | Data Payload | Description |
-| --- | --- | --- | --- |
-| `init` | `[init, admin]` | `(1u32, timestamp)` | Contract initialized |
-| `gateway` | `[gateway, new_gateway]` | `(1u32, timestamp)` | Gateway account rotated |
-| `admin_proposed` | `[admin_proposed, current_admin, pending_admin]` | `(1u32, timestamp)` | Admin nomination proposed |
-| `admin_changed` | `[admin_changed, old_admin, new_admin]` | `(1u32, timestamp)` | Admin nomination accepted |
-| `service_registered` | `[service_registered, provider]` | `(1u32, service_id, price_per_call)` | Service registered or re-priced |
-| `lease_created` | `[lease_created, consumer, lease_id]` | `(1u32, service_id, calls_limit, price_paid)` | New lease created and escrow funded |
-| `calls_committed` | `[calls_committed, consumer, lease_id]` | `(1u32, calls_used, remaining)` | Calls committed by gateway |
-| `lease_revoked` | `[lease_revoked, consumer, lease_id]` | `(1u32, refund_amount)` | Lease revoked early by consumer |
-| `lease_settled` | `[lease_settled, provider, lease_id]` | `(1u32, provider_payout, consumer_refund)` | Escrow settled after expiry/exhaustion |
+The contract publishes `init`, `gateway`, `gateway_proposed`, `gateway_changed`,
+`admin_proposed`, `admin_changed`, `paused`, `unpaused`, `contract_updated`,
+`service_registered`, `lease_created`, `calls_committed`, `lease_revoked` and
+`lease_settled`. The [contract event schema](./docs/event-schema.md) gives each
+event's topics, data payload and trigger, the current event version, and a
+decoding example for the Stellar SDK.
 
 Escrow invariant: the contract only ever pays out `price_paid` once per lease,
 split as `used/total` to the provider and `(total-used)/total` to the consumer.
@@ -1337,7 +1329,7 @@ pnpm contract:test # cargo test against a real SAC instance
 pnpm contract:build# stellar contract build (wasm32v1-none)
 pnpm build         # tsc emit for both packages (topological order)
 pnpm test          # vitest: package tests + PR-title rules
-pnpm lint          # eslint (flat config, typescript-eslint)
+pnpm lint          # eslint (flat config, typescript-eslint); warnings fail
 pnpm typecheck     # build, then tsc --noEmit in every package
 ```
 

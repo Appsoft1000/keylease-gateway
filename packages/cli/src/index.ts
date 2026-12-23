@@ -1030,6 +1030,7 @@ Usage:
   ${CLI_NAME} services [list] [--start <n>] [--limit <n>]
   ${CLI_NAME} set-service-active --service <id> --active true|false
     --secret <key>
+  ${CLI_NAME} register-service --service <id> --price <amount> --secret <key>
   ${CLI_NAME} doctor  [--network <name>] [--rpc <url>] [--contract <id>]
     [--json]
   ${CLI_NAME} completions <shell>
@@ -1051,6 +1052,7 @@ Commands:
   import-sessions Import and validate sessions from a JSON file
   services    List registered services and their price per call
   set-service-active Pause or resume a service as its provider
+  register-service Register a service or change its price as its provider
   doctor      Check config, sessions, RPC reachability and contract existence
   completions Print a bash, zsh or fish completion script
 
@@ -1069,6 +1071,10 @@ Options:
                               (positive integer)
   --timeout <seconds>         Transaction envelope timeout (positive integer;
                               default: 60)
+  --poll-interval <ms>        Transaction confirmation polling interval in
+                              milliseconds
+  --price <amount>            Price per call in token smallest units (for
+                              "register-service")
   --wait-for-index            Wait until the acquired lease appears in
                               consumer leases index
   --index-timeout <duration>  Indexer wait timeout (e.g. 30s, 500ms;

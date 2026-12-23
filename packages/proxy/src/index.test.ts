@@ -1,4 +1,3 @@
-import { Keypair } from '@stellar/stellar-sdk';
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_INCOMING_REQUEST_TIMEOUT_MS,
@@ -10,7 +9,6 @@ import {
   ProxyConfigError,
   describeConfig,
   resolveConfig,
-  startProxy,
 } from './index.js';
 import { PROXY_VERSION } from './version.js';
 

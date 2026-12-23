@@ -18,13 +18,11 @@ packages and workspace remain at `0.1.0`.
 
 ### Added
 
-- Docs CI now runs `scripts/check-markdown.mjs` (no new dependency), validating
-  markdown table row/separator widths, fenced code blocks, relative links and
-  trailing whitespace in `README.md` and `docs/` with `file:line` reports
-  (#299). CI concurrency now cancels superseded pull-request runs only, keyed
-  by workflow and PR number, so push-to-main runs are never cancelled
-  mid-flight (#294).
-
+- `keylease env` now backs up an existing target file to `<file>.bak` (mode
+  `0600`) before it rewrites the file, including `--unset` rewrites; missing or
+  unchanged files do not create a backup (#244).
+- Tests for the pnpm advisory tracking script that converts high and critical
+  audit results into the weekly GitHub tracking issue (#368).
 - `KEYLEASE_ALLOWED_METHODS` (default `GET,POST,PUT,PATCH,DELETE`) restricts the HTTP
   methods the proxy forwards. Any other method gets `405 method_not_allowed` with
   an `Allow` header before the token is verified, so it never spends a lease call;
@@ -108,6 +106,7 @@ packages and workspace remain at `0.1.0`.
 
 ### Changed
 
+- `pnpm lint` runs ESLint with `--max-warnings 0`, locally and in CI (#291).
 - `contracts/keylease-core` is bumped from `0.2.0` to `0.3.0` because the new
   entry point and event are additive ABI changes. No release tag is created by
   this change.
@@ -118,6 +117,11 @@ packages and workspace remain at `0.1.0`.
 
 ### Fixed
 
+- `@keylease/proxy` compiles again: the `SIGHUP` CORS reload used
+  `setProxyCors` without importing it and reassigned a constant.
+- `keylease help` lists `register-service`, `--price` and `--poll-interval`.
+- The README event catalogue no longer lists a schema version on every payload or
+  a `lease_extended` event; the contract source has neither.
 - Fix the compiled session-store error constructor so first acquisition can
   create its private session file; exercise the built artifact in regression tests.
 - Restore bounds, service-index helpers, pause/admin-event definitions and
