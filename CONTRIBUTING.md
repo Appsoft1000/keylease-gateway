@@ -19,7 +19,7 @@ workspace checks, and starting the proxy locally, see the
 pnpm install        # Node >= 20.11, pnpm 12 (see "packageManager")
 pnpm build          # tsc emit for both packages
 pnpm test           # vitest: package suites + the PR-title rules in scripts/
-pnpm lint           # eslint
+pnpm lint           # eslint; warnings fail too
 pnpm typecheck      # build + tsc --noEmit
 pnpm test:e2e       # scripted end-to-end flow: proxy + simulated soroban network
 
@@ -250,6 +250,11 @@ packages/proxy/src
   JSON body `{ error, message }`.
 - **Imports**: ESM with explicit `.js` extensions, `import type` for
   type-only imports (enforced by eslint).
+- **No lint warnings.** `pnpm lint` runs ESLint with `--max-warnings 0`, and CI
+  runs the same script, so a warning fails the build just like an error. Fix the
+  code; if a finding is intentional, use a single-line
+  `// eslint-disable-next-line <rule> -- <reason>`. Unused disable comments are
+  reported as warnings and fail too.
 
 ## Commit messages and PR titles
 

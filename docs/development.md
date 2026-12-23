@@ -69,7 +69,7 @@ repository root.
 | Install dependencies | `pnpm install --frozen-lockfile` | Installs the exact workspace lockfile |
 | Build packages | `pnpm build` | Builds CLI and proxy |
 | Typecheck | `pnpm typecheck` | Builds first, then runs package typechecks |
-| Lint | `pnpm lint` | Runs ESLint across the repository |
+| Lint | `pnpm lint` | Runs ESLint across the repository; warnings fail (`--max-warnings 0`) |
 | Tests | `pnpm test` | Runs package Vitest suites and script tests |
 | Watch tests | `pnpm test:watch` | Runs package test watchers in parallel; stop with Ctrl+C |
 | Benchmarks | `pnpm benchmark` | Runs proxy benchmarks and prints the baseline report |
