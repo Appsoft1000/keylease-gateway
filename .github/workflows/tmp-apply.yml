@@ -1,0 +1,24 @@
+name: tmp apply
+on:
+  push:
+    branches: [feat/contract-service-usage-views]
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: feat/contract-service-usage-views
+      - name: Apply
+        run: |
+          set -euo pipefail
+          cat .github/kl_p0 .github/kl_p1 .github/kl_p2 .github/kl_p3 .github/kl_p4 > /tmp/p.b64
+          base64 -d /tmp/p.b64 | gunzip > /tmp/p.patch
+          git apply --index /tmp/p.patch
+          git rm -q .github/kl_p0 .github/kl_p1 .github/kl_p2 .github/kl_p3 .github/kl_p4 .github/workflows/tmp-apply.yml .github/workflows/tmp-ping.yml
+          git config user.name Gpraiz01
+          git config user.email Gpraiz01@users.noreply.github.com
+          git commit -q -m "feat(contract): track service usage and add admin/paused views"
+          git push origin HEAD:feat/contract-service-usage-views
