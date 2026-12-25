@@ -10,14 +10,27 @@ with the pre-1.0 policy below. Entries are grouped as `Added`, `Changed`,
 There are no Git release tags in this repository at the time of writing.
 Version numbers below come from the checked-in manifests. The historical core
 baseline is `0.2.0`; `contracts/keylease-core/Cargo.toml` is bumped to `0.3.0`
-in earlier `Unreleased` work; the source is now `0.4.0` for the completed
-error variants described below. The TypeScript
+in earlier `Unreleased` work; the source is now `0.5.0` for the service usage
+counters and views described below. The TypeScript
 packages and workspace remain at `0.1.0`.
 
 ## [Unreleased]
 
 ### Added
 
+- `Service` now tracks `calls_served` (calls committed through `use_call`,
+  including clamped commits that add only the calls still available) and
+  `revenue` (provider payouts from `settle` and `revoke`). Both counters use
+  checked arithmetic and survive re-pricing; the stored `Service` layout change
+  needs a migration or a fresh deploy (#266, #267).
+- New `get_pending_admin()` view returns the nominated admin, or `None` when no
+  handover is pending and after `accept_admin` clears the slot (#268).
+- New `is_paused()` view returns the emergency pause flag without exposing the
+  admin, token or gateway addresses; a missing config returns `NotInitialized`
+  (#269).
+- The CLI's `parseServiceState` reads the optional `calls_served` and `revenue`
+  fields when present and keeps working with records from older deployments
+  (#267).
 - `keylease env` now backs up an existing target file to `<file>.bak` (mode
   `0600`) before it rewrites the file, including `--unset` rewrites; missing or
   unchanged files do not create a backup (#244).

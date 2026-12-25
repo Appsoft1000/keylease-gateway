@@ -278,10 +278,24 @@ persistent storage tracks the TTL of each key independently.
 | `Config` | `Config` (`admin`, `token`, `gateway`, `lease_count`, `paused`) | Instance | `bump_instance_ttl` via `load_config` and `store_config`; this extends the shared instance TTL | `init`, `set_gateway`, `set_paused`, `create_lease` |
 | `PendingAdmin` | `Address` | Instance | `bump_instance_ttl`; reads follow `load_config`, and writes bump the shared instance TTL | `propose_admin` (set); `accept_admin` (remove) |
 | `PendingGateway` | `Address` | Instance | `bump_instance_ttl`; reads follow `load_config`, and writes bump the shared instance TTL | `propose_gateway` (set); `accept_gateway` (remove) |
-| `Service(String)` | `Service` | Persistent | `bump_persistent_ttl` on writes and successful `load_service` reads | `register_service`, `set_service_active`, `create_lease` |
+| `Service(String)` | `Service` (`provider`, `service`, `price_per_call`, `active`, `lease_count`, `calls_served`, `revenue`) | Persistent | `bump_persistent_ttl` on writes and successful `load_service` reads | `register_service`, `set_service_active`, `create_lease`, `use_call`, `settle`, `revoke` |
 | `Lease(u64)` | `Lease` | Persistent | `bump_persistent_ttl` on writes and successful `load_lease` reads | `create_lease`, `use_call`, `revoke`, `settle` (`revoke_expired_lease` and `settle_many` delegate to these writers) |
 | `ConsumerLeases(Address)` | `u32` lease count | Persistent | `bump_persistent_ttl` when an existing count is read or when it is written | `create_lease` (append to the consumer index) |
 | `ConsumerLease(Address, u32)` | `u64` lease id at that position | Persistent | `bump_persistent_ttl` on successful reads and writes | `create_lease` (append to the consumer index) |
+
+### Service lifetime counters
+
+Each `Service` record carries two monotonic counters. `calls_served` counts the
+calls actually committed by `use_call` across all leases of that service,
+including leases bought by different consumers. When a commit exceeds the
+remaining quota, the lease clamps at `calls_limit`, and the counter grows only by
+the calls that were still available. `revenue` counts the provider's lifetime
+payout in token smallest units from both `settle` and `revoke`. Both updates run
+after the token transfer they describe (or after the quota change for calls) and
+use checked arithmetic; overflow returns `InvalidAmount` and reverts the entire
+invocation. Re-pricing a service with `register_service` preserves both values.
+A service record that has already expired is not recreated by a counter update,
+so settlement and quota commits still work for leases that outlive it.
 
 ### Why the TTL thresholds are 7 and 30 days
 

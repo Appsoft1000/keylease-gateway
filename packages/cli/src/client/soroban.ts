@@ -108,6 +108,10 @@ export interface ServiceState {
   pricePerCall: number;
   active: boolean;
   leaseCount?: number;
+  /** Lifetime calls committed through `use_call`, when the contract reports them. */
+  callsServed?: number;
+  /** Lifetime provider payouts from `settle` and `revoke`, when reported. */
+  revenue?: number;
 }
 
 const MIN_SERVICE_ID_LENGTH = 1;
@@ -379,12 +383,24 @@ export function parseServiceState(value: xdr.ScVal): ServiceState {
   }
   const rawCount = raw['lease_count'];
   const leaseCount = typeof rawCount === 'number' || typeof rawCount === 'bigint' ? Number(rawCount) : 0;
+  const rawCallsServed = raw['calls_served'];
+  const callsServed =
+    typeof rawCallsServed === 'number' || typeof rawCallsServed === 'bigint'
+      ? Number(rawCallsServed)
+      : undefined;
+  const rawRevenue = raw['revenue'];
+  const revenue =
+    typeof rawRevenue === 'number' || typeof rawRevenue === 'bigint'
+      ? Number(rawRevenue)
+      : undefined;
   return {
     service,
     provider: requireAddress(raw['provider'], 'provider'),
     pricePerCall: requireFiniteNumber(raw['price_per_call'], 'price_per_call'),
     active: Boolean(raw['active']),
     leaseCount,
+    ...(callsServed === undefined ? {} : { callsServed }),
+    ...(revenue === undefined ? {} : { revenue }),
   };
 }
 

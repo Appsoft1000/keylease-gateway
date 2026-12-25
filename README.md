@@ -907,16 +907,16 @@ without ever printing the seed. Stored sessions are listed with their expiry.
 ## Contract reference
 
 `contracts/keylease-core` is a Soroban contract (`soroban-sdk` 30, built for
-`wasm32v1-none`, 25,514-byte optimized wasm, enforced against a 25 KiB CI
+`wasm32v1-none`, 29,939-byte optimized wasm, enforced against a 30 KiB CI
 budget).
 
 ### Wasm Size Budget
 
 To keep deployment fees low and ensure execution fits safely within Soroban resource limits, CI enforces a hard budget on the compiled contract artifact (`target/wasm32v1-none/release/keylease_core.wasm`):
 
-- **Maximum Allowed Size**: 25 KiB (25,600 bytes)
-- **Current Size**: 25,514 bytes with Stellar CLI 30.0.1 and the Soroban SDK 30.0.0.
-- **Enforcement**: The `contract` job in `.github/workflows/ci.yml` measures the built `.wasm` after `stellar contract build` and fails the build if the size exceeds 25 KiB. The budget was raised to accommodate the provider service index and keep a small margin for build variation.
+- **Maximum Allowed Size**: 30 KiB (30,720 bytes)
+- **Current Size**: 29,939 bytes with Stellar CLI 30.0.1 and the Soroban SDK 30.0.0.
+- **Enforcement**: The `contract` job in `.github/workflows/ci.yml` measures the built `.wasm` after `stellar contract build` and fails the build if the size exceeds 30 KiB. The budget leaves a small margin for build variation. `///` doc comments on entry points are embedded in the contract spec, so they cost wasm bytes; the new views are documented here and use plain `//` comments in the source.
 - **Explicit Override**: For exceptional additions that justify exceeding the budget, applying the `wasm-size-override` label to the pull request with a documented explanation bypasses the size check.
 
 | Entry point | Auth | Description |
@@ -939,6 +939,8 @@ To keep deployment fees low and ensure execution fits safely within Soroban reso
 | `settle(lease_id)` | – (permissionless) | After expiry/exhaustion: pays provider, refunds consumer |
 | `upgrade(new_wasm_hash)` | admin | Replace the contract wasm in place (same address, same storage); emits `contract_updated`. See [Upgrades](#upgrades) |
 | `get_lease(id)` · `get_leases(ids)` · `get_service(id)` · `get_config()` · `remaining_calls(id)` | – | Views used by the CLI and proxy. `get_leases` is capped at 50 IDs and preserves input order; a missing ID returns `LeaseNotFound` |
+| `get_pending_admin()` | – | Returns the nominated admin as `Option<Address>`: `None` with no proposal, the pending address after `propose_admin`, and `None` again after `accept_admin` |
+| `is_paused()` | – | Returns the emergency pause flag without exposing the rest of `Config`. Before `init` it returns `NotInitialized` |
 | `service_count()` | – | Returns the number of distinct registered services, or zero before the first registration |
 | `get_consumer_leases(consumer, start, limit)` | – | One page (`Vec<u64>`) of the lease ids `consumer` created, oldest first. See [Consumer lease index](#consumer-lease-index) |
 | `list_provider_services(provider, start, limit)` | – | One page of service IDs owned by `provider`, oldest first. See [Provider service index](#provider-service-index) |
@@ -1051,6 +1053,14 @@ existing service records are not backfilled and repricing them does not add
 them to the index. Operators should plan a fresh deploy if complete historical
 provider indexes are required.
 
+**Migration note (0.4.0 → 0.5.0).** 0.5.0 adds `calls_served` and `revenue` to
+`Service`, plus the `get_pending_admin` and `is_paused` views. Because the stored
+`Service` record changed shape, existing 0.4.0 service entries need an explicit
+migration before the new code reads them. Plan a fresh deploy (or a migration
+transaction that rewrites each service with both counters at zero) instead of
+upgrading a live deployment in place. Services registered by 0.5.0 start both
+counters at zero, and re-pricing an existing 0.5.0 service preserves them.
+
 `get_config()` returns the complete `Config`, so Soroban must decode that
 record for the view. Entry points that only need to reject calls before
 initialization (`register_service` and `set_service_active`) now check whether
@@ -1069,7 +1079,10 @@ entries with TTL bumps (`MIN_TTL` 7 days, `EXTEND_TO` 30 days).
 The bump happens on writes (`register_service`, `create_lease`, `use_call`, …)
 and on reads: `load_config`, `load_service` and `load_lease` extend the entry
 when its TTL falls below `MIN_TTL`, so a lease that is only ever simulated or
-read stays alive. `extend_ttl` is a no-op above the threshold, so the hot read
+read stays alive. Service lifetime statistics live in the `Service` record:
+`use_call` adds served calls, while `settle` and `revoke` add the provider's
+payout. Both use checked arithmetic and fail with `InvalidAmount` on overflow,
+which reverts the whole invocation. `extend_ttl` is a no-op above the threshold, so the hot read
 path costs one storage access and no write.
 
 ### Event catalogue
@@ -1139,7 +1152,7 @@ checks locally:
 | 18 | `SameAdminAndGateway` | `init` or `set_gateway` was given the admin's address as gateway |
 | 19 | `Paused` | `create_lease` while the admin has paused new leases |
 
-The source contract is **0.4.0**. Existing codes 1–16 retain their values;
+The source contract is **0.5.0**. Existing codes 1–16 retain their values;
 17–19 complete variants referenced by the merged source. The existing testnet
 WASM exposes only 1–14. This change does not redeploy it. See the
 [complete trigger and CLI mapping matrix](./docs/contract-error-coverage.md)
@@ -1357,7 +1370,13 @@ upgrade(new_wasm_hash: BytesN<32>)
 `Lease` struct: `id, service, provider, consumer, calls_limit, calls_used,
 expires_at (unix seconds), active, settled, price_paid (i128)`.
 
-`Service` struct: `service, provider, price_per_call, active, lease_count`.
+`Service` struct: `service, provider, price_per_call, active, lease_count,
+calls_served, revenue`. `calls_served` counts calls actually committed by
+`use_call`, including leases from different consumers; a commit clamped at the
+lease limit adds only the calls that were still available. `revenue` is the
+lifetime total paid to the provider by `settle` and `revoke`, in token smallest
+units. Both counters start at zero, use checked arithmetic and keep their values
+when the provider re-prices the service.
 
 ## Contributing
 

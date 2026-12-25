@@ -582,6 +582,46 @@ fn use_call_accumulates_and_clamps_at_the_limit() {
 }
 
 #[test]
+fn calls_served_accumulates_across_leases_and_consumers() {
+    let h = setup();
+    register(&h);
+    let second = Address::generate(&h.env);
+    StellarAssetClient::new(&h.env, &h.token).mint(&second, &1_000_000);
+
+    let first = h
+        .client
+        .create_lease(&h.consumer, &service_id(&h.env), &10, &3_600);
+    let second_lease = h
+        .client
+        .create_lease(&second, &service_id(&h.env), &4, &3_600);
+    let third = h
+        .client
+        .create_lease(&h.consumer, &service_id(&h.env), &5, &3_600);
+
+    assert_eq!(h.client.get_service(&service_id(&h.env)).calls_served, 0);
+
+    h.client.use_call(&first, &3);
+    assert_eq!(h.client.get_service(&service_id(&h.env)).calls_served, 3);
+
+    // A clamped commit counts only the calls that were still available.
+    h.client.use_call(&first, &999);
+    assert_eq!(h.client.get_service(&service_id(&h.env)).calls_served, 10);
+
+    h.client.use_call(&second_lease, &2);
+    h.client.use_call(&third, &1);
+    let stored = h.client.get_service(&service_id(&h.env));
+    assert_eq!(stored.calls_served, 13);
+    assert_eq!(stored.lease_count, 3);
+
+    // Re-pricing preserves the lifetime counters.
+    let repriced = h
+        .client
+        .register_service(&h.provider, &service_id(&h.env), &2_000);
+    assert_eq!(repriced.calls_served, 13);
+    assert_eq!(repriced.revenue, 0);
+}
+
+#[test]
 fn pause_blocks_new_leases_and_resumes_cleanly() {
     let h = setup();
     register(&h);
@@ -744,6 +784,45 @@ fn settle_pays_out_as_soon_as_quota_is_exhausted() {
     h.client.settle(&id);
     assert_eq!(balance(&h, &h.provider), 2_000);
     assert_eq!(balance(&h, &h.client.address), 0);
+}
+
+#[test]
+fn service_revenue_tracks_zero_partial_full_and_revoked_payouts() {
+    let h = setup();
+    register(&h);
+    let zero = h
+        .client
+        .create_lease(&h.consumer, &service_id(&h.env), &3, &60);
+    let partial = h
+        .client
+        .create_lease(&h.consumer, &service_id(&h.env), &10, &60);
+    h.client.use_call(&partial, &4);
+    let full = h
+        .client
+        .create_lease(&h.consumer, &service_id(&h.env), &2, &60);
+    h.client.use_call(&full, &2);
+    let revoked = h
+        .client
+        .create_lease(&h.consumer, &service_id(&h.env), &4, &60);
+    h.client.use_call(&revoked, &1);
+
+    h.env.ledger().with_mut(|li| li.timestamp = 120);
+
+    // No served calls: the provider is paid nothing and revenue stays zero.
+    h.client.settle(&zero);
+    assert_eq!(h.client.get_service(&service_id(&h.env)).revenue, 0);
+
+    h.client.settle(&partial);
+    assert_eq!(h.client.get_service(&service_id(&h.env)).revenue, 4_000);
+
+    h.client.settle(&full);
+    assert_eq!(h.client.get_service(&service_id(&h.env)).revenue, 6_000);
+
+    // A consumer revoke pays for used calls, so it also adds to revenue.
+    h.client.revoke(&revoked);
+    let stored = h.client.get_service(&service_id(&h.env));
+    assert_eq!(stored.revenue, 7_000);
+    assert_eq!(balance(&h, &h.provider), 7_000);
 }
 
 #[test]
@@ -1264,6 +1343,48 @@ fn checking_initialization_avoids_config_deserialization_and_preserves_ttl() {
         h.env.storage().instance().get(&DataKey::Config).unwrap()
     });
     assert_eq!(config.admin, h.admin);
+}
+
+#[test]
+fn pending_admin_view_reports_and_clears_proposals() {
+    let h = setup();
+    let first = Address::generate(&h.env);
+    let replacement = Address::generate(&h.env);
+
+    assert_eq!(h.client.get_pending_admin(), None);
+
+    h.client.propose_admin(&first);
+    assert_eq!(h.client.get_pending_admin(), Some(first));
+    assert_eq!(h.client.get_config().admin, h.admin);
+
+    // A new proposal replaces the nominee without changing the admin.
+    h.client.propose_admin(&replacement);
+    assert_eq!(h.client.get_pending_admin(), Some(replacement.clone()));
+    assert_eq!(h.client.get_config().admin, h.admin);
+
+    h.client.accept_admin();
+    assert_eq!(h.client.get_pending_admin(), None);
+    assert_eq!(h.client.get_config().admin, replacement);
+
+    let err = h.client.try_accept_admin().unwrap_err();
+    assert_eq!(err.unwrap(), Error::Unauthorized);
+}
+
+#[test]
+fn paused_view_tracks_state_and_requires_initialization() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(KeyleaseCore, ());
+    let client = KeyleaseCoreClient::new(&env, &contract_id);
+    let err = client.try_is_paused().unwrap_err();
+    assert_eq!(err.unwrap(), Error::NotInitialized);
+
+    let h = setup();
+    assert!(!h.client.is_paused());
+    assert!(h.client.set_paused(&true));
+    assert!(h.client.is_paused());
+    assert!(!h.client.set_paused(&false));
+    assert!(!h.client.is_paused());
 }
 
 #[test]
