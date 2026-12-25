@@ -137,6 +137,14 @@ pub struct Service {
     pub active: bool,
     /// Number of leases ever created for this service.
     pub lease_count: u64,
+    // Calls actually committed through `use_call` across every lease of this
+    // service. A commit clamped at the lease limit adds only the calls that
+    // were still available, so this matches served calls, not the requested
+    // `count`.
+    pub calls_served: u64,
+    // Total token amount paid to the provider for this service by `settle` and
+    // `revoke`, in token smallest units. Only successful transfers count.
+    pub revenue: i128,
 }
 
 #[contracttype]
@@ -235,6 +243,8 @@ fn execute_revoke(env: &Env, config: &Config, mut lease: Lease) -> Result<Lease,
     if refund > 0 {
         token_client.transfer(&contract_address, &lease.consumer, &refund);
     }
+
+    record_service_usage(env, &lease.service, 0, payable)?;
 
     lease.active = false;
     lease.settled = true;
@@ -346,6 +356,39 @@ fn store_lease(env: &Env, lease: &Lease) {
     let key = DataKey::Lease(lease.id);
     env.storage().persistent().set(&key, lease);
     bump_persistent_ttl(env, &key);
+}
+
+/// Add served calls and/or provider revenue to a service's lifetime counters.
+///
+/// The service entry is optional here: a lease can outlive the service record's
+/// TTL. Missing stats must not block quota commits or settlement, so an absent
+/// service is a no-op. Overflow is still a hard error and reverts the whole
+/// invocation.
+fn record_service_usage(
+    env: &Env,
+    service: &soroban_sdk::String,
+    served: u64,
+    revenue: i128,
+) -> Result<(), Error> {
+    if served == 0 && revenue == 0 {
+        return Ok(());
+    }
+    let key = DataKey::Service(service.clone());
+    if let Some(mut stored) = env.storage().persistent().get::<_, Service>(&key) {
+        match (
+            stored.calls_served.checked_add(served),
+            stored.revenue.checked_add(revenue),
+        ) {
+            (Some(calls), Some(total)) => {
+                stored.calls_served = calls;
+                stored.revenue = total;
+            }
+            _ => return Err(Error::InvalidAmount),
+        }
+        env.storage().persistent().set(&key, &stored);
+        bump_persistent_ttl(env, &key);
+    }
+    Ok(())
 }
 
 fn load_service_list(env: &Env) -> Vec<soroban_sdk::String> {
@@ -661,13 +704,18 @@ impl KeyleaseCore {
             }
         }
         let is_new = existing.is_none();
-        let lease_count = existing.map_or(0, |s| s.lease_count);
+        let (lease_count, calls_served, revenue) = match &existing {
+            Some(stored) => (stored.lease_count, stored.calls_served, stored.revenue),
+            None => (0, 0, 0),
+        };
         let stored = Service {
             provider: provider.clone(),
             service: service.clone(),
             price_per_call,
             active: true,
             lease_count,
+            calls_served,
+            revenue,
         };
         env.storage().persistent().set(&key, &stored);
         bump_persistent_ttl(&env, &key);
@@ -850,10 +898,14 @@ impl KeyleaseCore {
             return Err(Error::LeaseExpired);
         }
 
-        lease.calls_used = lease
-            .calls_used
-            .saturating_add(count)
-            .min(lease.calls_limit);
+        let previous_used = lease.calls_used;
+        lease.calls_used = previous_used.saturating_add(count).min(lease.calls_limit);
+        record_service_usage(
+            &env,
+            &lease.service,
+            (lease.calls_used - previous_used) as u64,
+            0,
+        )?;
         store_lease(&env, &lease);
         let remaining = lease.calls_limit.saturating_sub(lease.calls_used);
         env.events().publish(
@@ -935,6 +987,8 @@ impl KeyleaseCore {
         if refund > 0 {
             token_client.transfer(&escrow, &lease.consumer, &refund);
         }
+
+        record_service_usage(&env, &lease.service, 0, payable)?;
 
         lease.active = false;
         lease.settled = true;
@@ -1097,6 +1151,21 @@ impl KeyleaseCore {
     /// Contract configuration plus the number of leases ever created.
     pub fn get_config(env: Env) -> Result<Config, Error> {
         load_config(&env)
+    }
+
+    // Address nominated by the current admin, if a handover is pending. `None`
+    // before `propose_admin` and after `accept_admin` clears the slot; a new
+    // proposal replaces the previous nominee.
+    pub fn get_pending_admin(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PendingAdmin)
+    }
+
+    // Emergency pause flag for new leases. Loads only the configuration record
+    // and returns the boolean; a missing configuration returns
+    // `Error::NotInitialized`, like `get_config`. `set_paused` stays the only
+    // writer.
+    pub fn is_paused(env: Env) -> Result<bool, Error> {
+        Ok(load_config(&env)?.paused)
     }
 
     /// Read the crate ABI version, including before initialization.

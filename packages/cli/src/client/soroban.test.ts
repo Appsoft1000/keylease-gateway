@@ -10,6 +10,7 @@ import {
   mapContractError,
   parseLeaseId,
   parseLeaseState,
+  parseServiceState,
   encodeLeaseState,
   validateRpcUrl,
   validateServiceId,
@@ -670,6 +671,53 @@ describe('SorobanClient.setServiceActive', () => {
     expect(prepared).toHaveLength(1);
     const tx = prepared[0] as { operations: { type: string }[] };
     expect(tx.operations[0]?.type).toBe('invokeHostFunction');
+  });
+
+  it('parses the optional service usage counters without changing older records', () => {
+    const value = xdr.ScVal.scvMap([
+      new xdr.ScMapEntry({
+        key: xdr.ScVal.scvSymbol('service'),
+        val: nativeToScVal('weather-api', { type: 'string' }),
+      }),
+      new xdr.ScMapEntry({
+        key: xdr.ScVal.scvSymbol('provider'),
+        val: nativeToScVal(Address.fromString(provider.publicKey()), { type: 'address' }),
+      }),
+      new xdr.ScMapEntry({
+        key: xdr.ScVal.scvSymbol('price_per_call'),
+        val: nativeToScVal(1_000n, { type: 'i128' }),
+      }),
+      new xdr.ScMapEntry({
+        key: xdr.ScVal.scvSymbol('active'),
+        val: nativeToScVal(true, { type: 'bool' }),
+      }),
+      new xdr.ScMapEntry({
+        key: xdr.ScVal.scvSymbol('lease_count'),
+        val: nativeToScVal(2, { type: 'u32' }),
+      }),
+      new xdr.ScMapEntry({
+        key: xdr.ScVal.scvSymbol('calls_served'),
+        val: nativeToScVal(12n, { type: 'u64' }),
+      }),
+      new xdr.ScMapEntry({
+        key: xdr.ScVal.scvSymbol('revenue'),
+        val: nativeToScVal(9_000n, { type: 'i128' }),
+      }),
+    ]);
+
+    expect(parseServiceState(value)).toMatchObject({
+      service: 'weather-api',
+      leaseCount: 2,
+      callsServed: 12,
+      revenue: 9_000,
+    });
+    expect(parseServiceState(serviceValue(true))).toEqual({
+      service: 'weather-api',
+      provider: provider.publicKey(),
+      pricePerCall: 1_000,
+      active: true,
+      leaseCount: 2,
+    });
   });
 
   it('maps a failed set_service_active transaction to ContractCallError', async () => {

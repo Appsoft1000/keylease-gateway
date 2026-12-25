@@ -8,7 +8,7 @@ disagree on an event's name or on its number of topics or data fields.
 
 ## Current event version
 
-**Event schema version: 1**, as published by contract source version `0.4.0`.
+**Event schema version: 1**, as published by contract source version `0.5.0`.
 
 The version is not carried by every event. Only `admin_proposed`,
 `admin_changed`, `gateway_proposed` and `gateway_changed` put it on the wire,
@@ -17,7 +17,7 @@ an indexer must not strip or expect a leading `1` on them. For those, call the
 contract's `version()` view to learn which contract version is deployed.
 
 A deployed contract may run older code than this source. The public testnet
-contract in [`deployments.json`](../deployments.json) predates `0.4.0`, so it
+contract in [`deployments.json`](../deployments.json) predates `0.5.0`, so it
 may not publish every event listed here.
 
 ## Encoding
