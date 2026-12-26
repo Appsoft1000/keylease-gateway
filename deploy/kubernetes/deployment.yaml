@@ -1,0 +1,101 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: keylease-proxy
+  labels:
+    app.kubernetes.io/name: keylease-proxy
+    app.kubernetes.io/component: proxy
+spec:
+  # Keep one replica unless every replica has the registered gateway secret
+  # and you have read the multi-replica quota caveats in docs/runbook.md.
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: keylease-proxy
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: keylease-proxy
+        app.kubernetes.io/component: proxy
+    spec:
+      # The proxy drains in-flight requests for KEYLEASE_SHUTDOWN_TIMEOUT_MS
+      # (10000 ms here) after SIGTERM. 30 s leaves room for the preStop delay
+      # plus the drain before the kubelet sends SIGKILL.
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        # The image already runs as the non-root "keylease" user. Pin a numeric
+        # UID so the kubelet can verify runAsNonRoot, and give the /tmp
+        # emptyDir a writable group.
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: proxy
+          image: ghcr.io/keylease-security/keylease-gateway/proxy:v0.1.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: keylease-proxy-config
+            - secretRef:
+                name: keylease-proxy-secrets
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 30
+          # Liveness never touches Soroban RPC: /healthz is process health only.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          # Readiness reports whether the verifier has a cached, reachable lease
+          # state. A freshly started instance answers 503 until it has served a
+          # verifiable request; see the notes in README.md.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              exec:
+                # Give the load balancer time to stop routing before SIGTERM.
+                command: ["sleep", "5"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}

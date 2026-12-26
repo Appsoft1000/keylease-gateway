@@ -22,6 +22,8 @@ export default defineConfig({
   test: {
     environment: 'node',
     include: ['src/**/*.test.ts'],
+    reporters: ['default', 'junit'],
+    outputFile: { junit: './test-results/junit.xml' },
     restoreMocks: true,
     coverage: {
       enabled: true,
@@ -32,6 +34,7 @@ export default defineConfig({
       // Explicitly exclude test fixtures and build artifacts
       exclude: [
         'src/**/*.test.ts',
+        'src/**/*.bench.ts',
         'dist/**',
       ],
       thresholds: {

@@ -19,8 +19,8 @@ export const README_PATH = 'README.md';
  * comment that explains why the name must stay undocumented.
  */
 export const IGNORED_PROXY_ENV_VARS = new Map([
-  // Add internal-only variables here, for example:
-  // ['KEYLEASE_INTERNAL_ONLY', 'used only by the test harness'],
+  // Compatibility alias for KEYLEASE_CONTRACT_ID, read by the Soroban client.
+  ['KEYLEASE_CONTRACT', 'compatibility alias for KEYLEASE_CONTRACT_ID'],
 ]);
 
 const PROXY_ENV_KEY = /^\s*(KEYLEASE_[A-Z0-9_]+)\??\s*:/gm;

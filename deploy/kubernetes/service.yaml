@@ -1,0 +1,22 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: keylease-proxy
+  labels:
+    app.kubernetes.io/name: keylease-proxy
+    app.kubernetes.io/component: proxy
+spec:
+  type: ClusterIP
+  # /readyz is 503 until the instance has verified one lease. A Service
+  # normally stops routing to unready pods, which would leave a cold pod with
+  # no way to warm its cache. The proxy fails closed for requests it cannot
+  # verify, so publishing unready addresses is safe here and lets the first
+  # valid request make the pod Ready. Remove this if an ingress warms the pods.
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: keylease-proxy
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP

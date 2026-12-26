@@ -12,22 +12,39 @@ export const COMPLETION_NETWORKS = ['testnet', 'mainnet', 'local'] as const;
 export const FLAG_DESCRIPTIONS: Record<string, string> = {
   '--service': 'service identifier',
   '--calls': 'number of calls to prepay',
-  '--count': 'number of calls to commit',
+  '--count': 'number of calls to commit on chain',
   '--duration': 'lease lifetime in seconds',
   '--secret': 'stellar secret seed of the consumer',
   '--dry-run': 'quote the price without acquiring',
   '--lease': 'on-chain lease id',
-  '--fee': 'transaction fee in stroops',
-  '--timeout': 'transaction timeout in seconds',
   '--token': 'session bearer token',
   '--check-chain': 'also check the lease over Soroban RPC',
-  '--file': 'target env file',
+  '--all': 'quote every registered service or summarise stored unexpired leases',
+  '--file': 'target env file or session export JSON file',
+  '--output': 'destination file path for exported sessions',
+  '--include-tokens': 'include raw session tokens in exported JSON',
+  '--replace': 'overwrite existing lease ids during import',
+  '--wait-for-index': 'poll consumer leases index after acquire',
+  '--index-timeout': 'timeout while waiting for consumer lease index',
   '--network': 'network name',
   '--rpc': 'Soroban RPC endpoint',
   '--contract': 'keylease-core contract id',
   '--prune': 'remove expired sessions',
+  '--remove': 'forget one or more stored lease ids',
+  '--start': 'zero-based offset of the first service in the page',
+  '--limit': 'maximum number of services in the page (1-50)',
+  '--active': 'activate or pause a service (true or false)',
+  '--price': 'price per call in token smallest units',
+  '--poll-interval': 'transaction confirmation polling interval in milliseconds',
+  '--unset': 'remove KeyLease session keys from the env file',
+  '--export': 'write export KEY=value assignments',
+  '--yes': 'skip the confirmation prompt',
+  '--force': 'overwrite an existing config file',
   '--json': 'machine-readable JSON output',
-  '--quiet': 'suppress human-readable output',
+  '--quiet': 'suppress human-readable success output',
+  '--verbose': 'print debug diagnostics to stderr',
+  '--fee': 'transaction fee in stroops',
+  '--timeout': 'transaction timeout in seconds',
   '--help': 'show help',
   '--version': 'show the CLI version',
 };
@@ -36,17 +53,25 @@ export const FLAG_DESCRIPTIONS: Record<string, string> = {
 export const VALUE_FLAGS: readonly string[] = [
   '--service',
   '--calls',
-  '--count',
   '--duration',
   '--secret',
   '--lease',
-  '--fee',
-  '--timeout',
   '--token',
   '--file',
+  '--output',
+  '--index-timeout',
   '--network',
   '--rpc',
   '--contract',
+  '--count',
+  '--remove',
+  '--start',
+  '--limit',
+  '--active',
+  '--fee',
+  '--timeout',
+  '--poll-interval',
+  '--price',
 ];
 
 export interface CompletionCommand {
@@ -55,7 +80,7 @@ export interface CompletionCommand {
   flags: readonly string[];
 }
 
-const GLOBAL_FLAGS = ['--help', '--version', '--network', '--rpc', '--contract', '--json', '--quiet'] as const;
+const GLOBAL_FLAGS = ['--help', '--version', '--network', '--rpc', '--contract', '--json', '--verbose', '--quiet'] as const;
 
 /**
  * The single command/flag table every shell script is rendered from. Keep it
@@ -66,52 +91,108 @@ export const COMPLETION_COMMANDS: readonly CompletionCommand[] = [
   {
     name: 'acquire',
     summary: 'Prepay a lease and mint a session bearer token',
-    flags: ['--service', '--calls', '--duration', '--secret', '--dry-run', '--network', '--rpc', '--contract', '--fee', '--timeout', '--json', '--quiet', '--help'],
+    flags: [
+      '--service',
+      '--calls',
+      '--duration',
+      '--secret',
+      '--dry-run',
+      '--wait-for-index',
+      '--index-timeout',
+      '--fee',
+      '--timeout',
+      '--poll-interval',
+      '--network',
+      '--rpc',
+      '--contract',
+      '--json',
+      '--help',
+    ],
   },
   {
     name: 'quote',
-    summary: 'Quote the price of a call batch without signing',
-    flags: ['--service', '--calls', '--network', '--rpc', '--contract', '--json', '--help'],
+    summary: 'Quote call prices for a service or all registered services',
+    flags: ['--service', '--calls', '--all', '--network', '--rpc', '--contract', '--json', '--help'],
   },
   {
     name: 'env',
     summary: 'Write session keys into a local .env file',
-    flags: ['--service', '--file', '--json', '--help'],
+    flags: ['--service', '--file', '--export', '--unset', '--json', '--quiet', '--help'],
   },
   {
     name: 'status',
     summary: 'Inspect a lease or verify a session token',
-    flags: ['--lease', '--token', '--check-chain', '--network', '--rpc', '--contract', '--json', '--help'],
+    flags: ['--lease', '--token', '--check-chain', '--all', '--network', '--rpc', '--contract', '--json', '--help'],
+  },
+  {
+    name: 'decode-token',
+    summary: 'Decode a session token without verifying its signature',
+    flags: ['--json', '--help'],
   },
   {
     name: 'settle',
     summary: 'Settle a lease: provider payout and consumer refund',
-    flags: ['--lease', '--secret', '--network', '--rpc', '--contract', '--fee', '--timeout', '--json', '--help'],
+    flags: ['--lease', '--secret', '--yes', '--fee', '--timeout', '--poll-interval', '--network', '--rpc', '--contract', '--json', '--help'],
   },
   {
     name: 'revoke',
     summary: 'End a lease early and refund its unused calls',
-    flags: ['--lease', '--secret', '--network', '--rpc', '--contract', '--fee', '--timeout', '--json', '--help'],
+    flags: ['--lease', '--secret', '--yes', '--fee', '--timeout', '--poll-interval', '--network', '--rpc', '--contract', '--json', '--help'],
+  },
+  {
+    name: 'use-call',
+    summary: 'Commit served calls on chain as the registered gateway',
+    flags: ['--lease', '--count', '--secret', '--poll-interval', '--network', '--rpc', '--contract', '--json', '--help'],
+  },
+  {
+    name: 'whoami',
+    summary: 'Show resolved network, contract, consumer key and stored leases',
+    flags: ['--secret', '--network', '--rpc', '--contract', '--json', '--help'],
   },
   {
     name: 'release',
     summary: 'Release an expired lease to claim the consumer refund',
-    flags: ['--lease', '--secret', '--network', '--rpc', '--contract', '--json', '--help'],
+    flags: ['--lease', '--secret', '--fee', '--timeout', '--poll-interval', '--network', '--rpc', '--contract', '--json', '--help'],
   },
   {
-    name: 'use-call',
-    summary: 'Manually commit served calls on chain',
-    flags: ['--lease', '--count', '--secret', '--network', '--rpc', '--contract', '--json', '--help'],
-  },
-  {
-    name: 'whoami',
-    summary: 'Show resolved configuration and stored sessions',
-    flags: ['--network', '--rpc', '--contract', '--secret', '--json', '--help'],
+    name: 'config',
+    summary: 'Show resolved configuration or write a starter config file',
+    flags: ['--force', '--service', '--network', '--rpc', '--contract', '--json', '--help'],
   },
   {
     name: 'sessions',
-    summary: 'List or prune locally stored leases',
-    flags: ['--prune', '--json', '--help'],
+    summary: 'List, prune or forget locally stored leases',
+    flags: ['--prune', '--remove', '--json', '--help'],
+  },
+  {
+    name: 'export-sessions',
+    summary: 'Export stored sessions to a secure JSON file',
+    flags: ['--include-tokens', '--output', '--json', '--help'],
+  },
+  {
+    name: 'import-sessions',
+    summary: 'Import sessions from a validated JSON file',
+    flags: ['--file', '--replace', '--json', '--help'],
+  },
+  {
+    name: 'services',
+    summary: 'List registered services and their price per call',
+    flags: ['--start', '--limit', '--network', '--rpc', '--contract', '--json', '--help'],
+  },
+  {
+    name: 'set-service-active',
+    summary: 'Pause or resume a service as its provider',
+    flags: ['--service', '--active', '--secret', '--fee', '--timeout', '--poll-interval', '--network', '--rpc', '--contract', '--json', '--help'],
+  },
+  {
+    name: 'register-service',
+    summary: 'Register a service or update its price as its provider',
+    flags: ['--service', '--price', '--secret', '--fee', '--timeout', '--poll-interval', '--network', '--rpc', '--contract', '--json', '--help'],
+  },
+  {
+    name: 'doctor',
+    summary: 'Check config, session store, RPC reachability and contract existence',
+    flags: ['--network', '--rpc', '--contract', '--json', '--help'],
   },
   {
     name: 'completions',
@@ -252,6 +333,19 @@ function renderFish(): string {
       return options;
     })
     .join('\n');
+  const globalCompletions = GLOBAL_FLAGS.filter(
+    (flag) => !['--help', '--version', '--quiet'].includes(flag),
+  )
+    .map((flag) => {
+      const name = flag.slice(2);
+      const values = VALUE_FLAGS.includes(flag)
+        ? flag === '--network'
+          ? ` -x -a '${COMPLETION_NETWORKS.join(' ')}'`
+          : ' -r'
+        : '';
+      return `complete -c keylease -l ${name}${values} -d '${descriptionFor(flag)}'`;
+    })
+    .join('\n');
 
   return `${banner('fish')}
 # Install: keylease completions fish > ~/.config/fish/completions/keylease.fish
@@ -259,6 +353,8 @@ function renderFish(): string {
 complete -c keylease -f
 complete -c keylease -s h -l help -d '${descriptionFor('--help')}'
 complete -c keylease -s V -l version -d '${descriptionFor('--version')}'
+complete -c keylease -l quiet -d '${descriptionFor('--quiet')}'
+${globalCompletions}
 ${subcommands}
 complete -c keylease -n '__fish_seen_subcommand_from completions' -x -a '${COMPLETION_SHELLS.join(' ')}'
 ${argCompletions}`;

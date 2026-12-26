@@ -12,8 +12,7 @@
   "scripts": {
     "build": "pnpm -r build",
     "typecheck": "pnpm build && pnpm -r typecheck",
-    "lint": "eslint .",
-    "check:proxy-env-docs": "node scripts/check-proxy-env-docs.mjs",
+    "lint": "eslint . --max-warnings 0",
     "commitlint": "commitlint --config commitlint.config.mjs",
     "test": "pnpm -r test && vitest run scripts",
     "benchmark": "pnpm --filter @keylease/proxy bench && node scripts/benchmark-report.mjs packages/proxy/benchmark-results.json packages/proxy/benchmark-baseline.json",
@@ -22,17 +21,19 @@
     "contract:build": "cd contracts/keylease-core && stellar contract build",
     "contract:test": "cd contracts/keylease-core && cargo test",
     "test:e2e": "node scripts/test-e2e.mjs",
-    "deploy:testnet": "node packages/cli/scripts/deploy-testnet.mjs"
+    "deploy:testnet": "node packages/cli/scripts/deploy-testnet.mjs",
+    "check:markdown": "node scripts/check-markdown.mjs",
+    "check:proxy-env-docs": "node scripts/check-proxy-env-docs.mjs"
   },
   "devDependencies": {
     "@commitlint/cli": "21.3.0",
-    "@eslint/js": "^9.0.0",
-    "@types/node": "^26.6.10",
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^26.6.12",
     "@vitest/coverage-v8": "^3.2.7",
-    "eslint": "^10.16.0",
+    "eslint": "^10.17.0",
     "globals": "^17.15.0",
     "typescript": "^6.0.3",
-    "typescript-eslint": "^8.74.0",
+    "typescript-eslint": "^8.76.0",
     "vitest": "^3.0.0"
   }
 }

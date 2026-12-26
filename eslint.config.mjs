@@ -36,9 +36,16 @@ export default tseslint.config(
     },
   },
   {
+    files: ['packages/**/src/**/*'],
+    rules: {
+      'no-console': ['error', { allow: ['warn', 'error'] }],
+    },
+  },
+  {
     files: ['**/*.test.ts', '**/tests/**/*.ts'],
     rules: {
       '@typescript-eslint/no-non-null-assertion': 'off',
+      'no-console': 'off',
     },
   },
 );

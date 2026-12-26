@@ -6,13 +6,19 @@ import type { LeaseState } from '@keylease/cli/soroban';
 import { describe, expect, it, vi } from 'vitest';
 import {
   buildProxyServer,
+  CircuitBreaker,
   buildUpstreamHeaders,
   copyResponseHeaders,
+  DEFAULT_RESPONSE_HEADER_TIMEOUT_MS,
   resolveUpstreamUrl,
   drainProxyServer,
+  applyNoCacheToErrorReply,
+  validateTraceparent,
+  generateTraceparent,
 } from './server.js';
 import { LeaseVerifier, type LeaseStateProvider } from './verifier.js';
 import { resolveConfig, describeConfig, attachSignalHandlers, ProxyConfigError } from './index.js';
+import { PROXY_VERSION } from './version.js';
 
 const consumer = Keypair.random();
 const NOW = Math.floor(Date.now() / 1000);
@@ -201,6 +207,34 @@ describe('proxy routing', () => {
     await app.close();
   });
 
+  it('returns 401 invalid_authorization for malformed bearer schemes', async () => {
+    const provider: LeaseStateProvider = { getLeaseState: vi.fn(async () => leaseState()) };
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier(provider),
+      fetchImpl: stubFetch(() => okJson({ upstream: true })).impl,
+    });
+
+    for (const authorization of [
+      'Basic dXNlcjpwYXNz',
+      'Bearer',
+      'Bearer token extra',
+      'Bearer token, Bearer another',
+    ]) {
+      const res = await app.inject({
+        method: 'GET',
+        url: '/v1/weather',
+        headers: { authorization },
+      });
+
+      expect(res.statusCode).toBe(401);
+      expect(res.json()).toMatchObject({ error: 'invalid_authorization' });
+    }
+
+    expect(provider.getLeaseState).not.toHaveBeenCalled();
+    await app.close();
+  });
+
   it('rejects an invalid token without touching the chain', async () => {
     const { impl, calls } = stubFetch(() => okJson({ upstream: true }));
     const provider: LeaseStateProvider = { getLeaseState: vi.fn(async () => leaseState()) };
@@ -245,6 +279,45 @@ describe('proxy routing', () => {
     expect(forwardedHeaders['x-keylease-custom']).toBeUndefined();
     expect(forwardedHeaders['x-keylease-evil']).toBeUndefined();
     await app.close();
+  });
+
+  it('forwards upstream status text and JSON body for 404, 429 and 500 responses', async () => {
+    const cases = [
+      { status: 404, statusText: 'Nope Not Found', body: { error: 'missing', code: 404 } },
+      { status: 429, statusText: 'Slow Down', body: { error: 'rate_limited', retry: true } },
+      { status: 500, statusText: 'Upstream Boom', body: { error: 'internal', detail: 'boom' } },
+    ] as const;
+
+    for (const testCase of cases) {
+      const { impl } = stubFetch(
+        () =>
+          new Response(JSON.stringify(testCase.body), {
+            status: testCase.status,
+            statusText: testCase.statusText,
+            headers: { 'content-type': 'application/json' },
+          }),
+      );
+
+      const app = buildProxyServer({
+        upstream: 'https://api.example.com',
+        verifier: makeVerifier({ getLeaseState: async () => leaseState() }),
+        fetchImpl: impl,
+      });
+
+      const response = await app.inject({
+        method: 'GET',
+        url: '/v1/weather',
+        headers: { authorization: `Bearer ${mintToken()}` },
+      });
+
+      expect(response.statusCode).toBe(testCase.status);
+      expect(response.statusMessage).toBe(testCase.statusText);
+      expect(response.headers['x-keylease-lease-id']).toBe('lease-1');
+      expect(response.headers['x-keylease-calls-remaining']).toBe('9');
+      expect(JSON.parse(response.body)).toEqual(testCase.body);
+
+      await app.close();
+    }
   });
 
   it('forwards an allowed request and returns the upstream response', async () => {
@@ -584,6 +657,46 @@ describe('proxy routing', () => {
     }
   });
 
+  it('cancels a streaming upstream body when the client disconnects', async () => {
+    let markBodyCancelled!: () => void;
+    const bodyCancelled = new Promise<void>((resolve) => {
+      markBodyCancelled = resolve;
+    });
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('partial response'));
+      },
+      cancel() {
+        markBodyCancelled();
+      },
+    });
+    const { impl } = stubFetch(() => new Response(body, { headers: { 'content-type': 'text/plain' } }));
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState() }),
+      fetchImpl: impl,
+    });
+    const address = await app.listen({ host: '127.0.0.1', port: 0 });
+    const client = httpRequest(address, {
+      method: 'GET',
+      path: '/v1/data',
+      headers: { authorization: `Bearer ${mintToken()}` },
+    });
+    client.on('error', () => {});
+    client.on('response', (response) => {
+      response.once('data', () => response.destroy());
+    });
+    client.end();
+
+    try {
+      await bodyCancelled;
+      expect(await drainProxyServer(app, 1_000)).toBe('drained');
+    } finally {
+      client.destroy();
+      await app.close();
+    }
+  });
+
   it('preserves repeated vary and link headers alongside multiple set-cookie headers', async () => {
     const headers = new Headers();
     headers.append('vary', 'Accept-Encoding');
@@ -727,7 +840,8 @@ describe('proxy routing', () => {
     expect(res.statusCode).toBe(200);
     expect(res.body).toBe(decoded);
     expect(res.headers['content-encoding']).toBeUndefined();
-    expect(res.headers['content-length']).toBe(String(Buffer.byteLength(decoded)));
+    expect(res.headers['content-length']).toBeUndefined();
+    expect(Buffer.byteLength(res.body)).toBe(Buffer.byteLength(decoded));
     expect(res.headers['content-type']).toContain('application/json');
     await app.close();
   });
@@ -883,7 +997,8 @@ describe('proxy routing', () => {
 
       const res = await app.inject({ method: 'GET', url: '/healthz' });
       expect(res.statusCode).toBe(200);
-      expect(res.json()).toEqual({ status: 'ok' });
+      expect(res.json()).toEqual({ status: 'ok', version: PROXY_VERSION });
+      expect(res.headers['content-type']).toContain('application/json');
       expect(calls).toHaveLength(0);
       await app.close();
     });
@@ -932,6 +1047,106 @@ describe('proxy routing', () => {
     });
   });
 
+  describe('POST /admin/cache/flush', () => {
+    const ADMIN_TOKEN = 'test-admin-token';
+
+    function buildAdminApp(verifier: LeaseVerifier, adminToken?: string) {
+      return buildProxyServer({
+        upstream: 'https://api.example.com',
+        verifier,
+        ...(adminToken === undefined ? {} : { adminToken }),
+      });
+    }
+
+    it('returns 404 when no admin token is configured', async () => {
+      const verifier = makeVerifier({ getLeaseState: async () => leaseState() });
+      const app = buildAdminApp(verifier);
+
+      const res = await app.inject({
+        method: 'POST',
+        url: '/admin/cache/flush',
+        headers: { authorization: `Bearer ${ADMIN_TOKEN}` },
+      });
+      expect(res.statusCode).toBe(404);
+      await app.close();
+    });
+
+    it('rejects missing or incorrect bearer tokens', async () => {
+      const verifier = makeVerifier({ getLeaseState: async () => leaseState() });
+      const app = buildAdminApp(verifier, ADMIN_TOKEN);
+
+      for (const headers of [{}, { authorization: 'Bearer wrong-token' }, { authorization: ADMIN_TOKEN }]) {
+        const res = await app.inject({ method: 'POST', url: '/admin/cache/flush', headers });
+        expect(res.statusCode).toBe(401);
+        expect(res.headers['www-authenticate']).toBe('Bearer');
+      }
+      await app.close();
+    });
+
+    it('flushes cached lease and denial state for an authorized request', async () => {
+      let providerCalls = 0;
+      const verifier = makeVerifier({
+        getLeaseState: async () => {
+          providerCalls += 1;
+          return leaseState();
+        },
+      });
+      const app = buildAdminApp(verifier, ADMIN_TOKEN);
+
+      await verifier.verifyAuthorization(`Bearer ${mintToken()}`);
+      await verifier.verifyAuthorization(`Bearer ${mintToken()}`);
+      expect(providerCalls).toBe(1);
+
+      const res = await app.inject({
+        method: 'POST',
+        url: '/admin/cache/flush',
+        headers: { authorization: `Bearer ${ADMIN_TOKEN}` },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toEqual({
+        status: 'ok',
+        flushed: { cacheEntries: 1, denialEntries: 0, inFlight: 0 },
+      });
+
+      await verifier.verifyAuthorization(`Bearer ${mintToken()}`);
+      expect(providerCalls).toBe(2);
+      await app.close();
+    });
+
+    it('resets in-flight entries and does not let pre-flush fetches repopulate the cache', async () => {
+      let providerCalls = 0;
+      let release!: (lease: LeaseState) => void;
+      const pending = new Promise<LeaseState>((resolve) => {
+        release = resolve;
+      });
+      const verifier = makeVerifier({
+        getLeaseState: async () => {
+          providerCalls += 1;
+          return pending;
+        },
+      });
+      const app = buildAdminApp(verifier, ADMIN_TOKEN);
+
+      const inFlightVerification = verifier.verifyAuthorization(`Bearer ${mintToken()}`);
+      expect(providerCalls).toBe(1);
+
+      const res = await app.inject({
+        method: 'POST',
+        url: '/admin/cache/flush',
+        headers: { authorization: `Bearer ${ADMIN_TOKEN}` },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toMatchObject({ status: 'ok', flushed: { inFlight: 1 } });
+
+      release(leaseState());
+      await inFlightVerification;
+
+      await verifier.verifyAuthorization(`Bearer ${mintToken()}`);
+      expect(providerCalls).toBe(2);
+      await app.close();
+    });
+  });
+
   describe('Prometheus metrics endpoint', () => {
     it('is not registered when metricsEnabled is false or unset', async () => {
       const app = buildProxyServer({
@@ -956,7 +1171,7 @@ describe('proxy routing', () => {
       const initial = await app.inject({ method: 'GET', url: '/metrics' });
       expect(initial.statusCode).toBe(200);
       expect(initial.headers['content-type']).toContain('text/plain');
-      expect(initial.body).toContain('keylease_requests_total 0');
+      expect(initial.body).not.toContain('keylease_requests_total{');
       expect(initial.body).toContain('keylease_requests_allowed_total 0');
       expect(calls).toHaveLength(0);
 
@@ -974,12 +1189,37 @@ describe('proxy routing', () => {
 
       const updated = await app.inject({ method: 'GET', url: '/metrics' });
       expect(updated.statusCode).toBe(200);
-      expect(updated.body).toContain('keylease_requests_total 2');
+      expect(updated.body).toContain('keylease_requests_total{service="default",outcome="allowed"} 1');
+      expect(updated.body).toContain('keylease_requests_total{service="default",outcome="invalid_token"} 1');
       expect(updated.body).toContain('keylease_requests_allowed_total 1');
       expect(updated.body).toContain('keylease_requests_denied_total{error="invalid_token"} 1');
       expect(updated.body).toContain('keylease_upstream_latency_seconds_count 1');
       expect(updated.body).toContain('keylease_cache_hits_total');
       expect(updated.body).toContain('keylease_cache_misses_total');
+      await app.close();
+    });
+
+    it('labels request totals by configured service and escapes label values', async () => {
+      const { impl } = stubFetch(() => okJson({ ok: true }));
+      const app = buildProxyServer({
+        upstream: 'https://api.example.com',
+        verifier: makeVerifier({ getLeaseState: async () => leaseState() }),
+        fetchImpl: impl,
+        metricsEnabled: true,
+        metricsServiceId: 'weather-"api"\\v1\nedge',
+      });
+
+      await app.inject({
+        method: 'GET',
+        url: '/v1/data',
+        headers: { authorization: `Bearer ${mintToken()}` },
+      });
+
+      const metrics = await app.inject({ method: 'GET', url: '/metrics' });
+      expect(metrics.statusCode).toBe(200);
+      expect(metrics.body).toContain(
+        'keylease_requests_total{service="weather-\\"api\\"\\\\v1\\nedge",outcome="allowed"} 1',
+      );
       await app.close();
     });
 
@@ -1188,6 +1428,105 @@ describe('resolveConfig KEYLEASE_UPSTREAM_TIMEOUT_MS', () => {
 
     expect(res.statusCode).toBe(504);
     expect(res.json()).toMatchObject({ error: 'gateway_timeout' });
+    await app.close();
+  });
+});
+
+describe('KEYLEASE_RESPONSE_HEADER_TIMEOUT_MS', () => {
+  const baseEnv = { KEYLEASE_UPSTREAM_URL: 'https://api.example.com' };
+
+  it('defaults to 15000 ms and accepts non-negative integer values', () => {
+    expect(resolveConfig(baseEnv).responseHeaderTimeoutMs).toBe(
+      DEFAULT_RESPONSE_HEADER_TIMEOUT_MS,
+    );
+    expect(describeConfig(resolveConfig(baseEnv))).toMatchObject({
+      responseHeaderTimeoutMs: DEFAULT_RESPONSE_HEADER_TIMEOUT_MS,
+    });
+    expect(
+      resolveConfig({ ...baseEnv, KEYLEASE_RESPONSE_HEADER_TIMEOUT_MS: '2500' })
+        .responseHeaderTimeoutMs,
+    ).toBe(2_500);
+    expect(
+      resolveConfig({ ...baseEnv, KEYLEASE_RESPONSE_HEADER_TIMEOUT_MS: '0' })
+        .responseHeaderTimeoutMs,
+    ).toBe(0);
+  });
+
+  it('rejects negative, fractional or non-numeric values', () => {
+    for (const bad of ['-1', '1.5', 'abc', '']) {
+      expect(() =>
+        resolveConfig({ ...baseEnv, KEYLEASE_RESPONSE_HEADER_TIMEOUT_MS: bad }),
+      ).toThrow(ProxyConfigError);
+    }
+  });
+
+  it('returns 504 when upstream response headers exceed their deadline', async () => {
+    const { impl } = stubFetch(
+      (_url, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          const signal = init?.signal;
+          const abort = () => reject(signal?.reason);
+          if (signal?.aborted) abort();
+          else signal?.addEventListener('abort', abort, { once: true });
+        }),
+    );
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState() }),
+      fetchImpl: impl,
+      requestTimeoutMs: 250,
+      responseHeaderTimeoutMs: 10,
+    });
+
+    const res = await app.inject({
+      method: 'GET',
+      url: '/v1/data',
+      headers: { authorization: `Bearer ${mintToken()}` },
+    });
+
+    expect(res.statusCode).toBe(504);
+    expect(res.json()).toMatchObject({ error: 'gateway_timeout' });
+    await app.close();
+  });
+
+  it('keeps the header deadline from interrupting a slower response body', async () => {
+    const { impl } = stubFetch(
+      (_url, init) =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('slow body'));
+              const signal = init?.signal;
+              const closeTimer = setTimeout(() => {
+                signal?.removeEventListener('abort', abort);
+                controller.close();
+              }, 40);
+              const abort = () => {
+                clearTimeout(closeTimer);
+                controller.error(signal?.reason);
+              };
+              signal?.addEventListener('abort', abort, { once: true });
+            },
+          }),
+          { headers: { 'content-type': 'text/plain' } },
+        ),
+    );
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState() }),
+      fetchImpl: impl,
+      requestTimeoutMs: 250,
+      responseHeaderTimeoutMs: 10,
+    });
+
+    const res = await app.inject({
+      method: 'GET',
+      url: '/v1/data',
+      headers: { authorization: `Bearer ${mintToken()}` },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toBe('slow body');
     await app.close();
   });
 });
@@ -1509,9 +1848,10 @@ describe('access log sizes', () => {
       path: '/echo',
       statusCode: 200,
       requestBytes: 5,
-      responseBytes: Number(res.headers['content-length']),
+      responseBytes: Buffer.byteLength(res.body),
     });
-    expect(Number(res.headers['content-length'])).toBeGreaterThan(0);
+    expect(Buffer.byteLength(res.body)).toBeGreaterThan(0);
+    expect(lines[0]?.['responseBytes']).toBeGreaterThan(0);
     expect(JSON.stringify(lines[0])).not.toContain('secret');
     await app.close();
   });
@@ -1653,6 +1993,73 @@ describe('buildUpstreamHeaders property test (request-smuggling vectors)', () =>
     const a = prng(42);
     const b = prng(42);
     expect([a(), a(), a()]).toEqual([b(), b(), b()]);
+  });
+});
+
+describe('CircuitBreaker transitions', () => {
+  it('walks closed -> open -> half-open -> closed with one probe at a time', () => {
+    let now = 0;
+    const breaker = new CircuitBreaker({ threshold: 2, cooldownMs: 5_000, clock: () => now });
+    expect(breaker.currentState()).toBe('closed');
+    expect(breaker.canAttempt()).toBe(true);
+
+    breaker.recordFailure();
+    expect(breaker.currentState()).toBe('closed');
+    expect(breaker.consecutiveFailureCount).toBe(1);
+
+    breaker.recordFailure();
+    expect(breaker.currentState()).toBe('open');
+    expect(breaker.consecutiveFailureCount).toBe(2);
+    expect(breaker.canAttempt()).toBe(false);
+    expect(breaker.getRetryAfterSeconds()).toBe(5);
+
+    now = 4_999;
+    expect(breaker.currentState()).toBe('open');
+    expect(breaker.canAttempt()).toBe(false);
+
+    now = 5_000;
+    expect(breaker.currentState()).toBe('half-open');
+    expect(breaker.canAttempt()).toBe(true); // the single probe slot
+    expect(breaker.canAttempt()).toBe(false); // no concurrent probes
+
+    breaker.recordSuccess();
+    expect(breaker.currentState()).toBe('closed');
+    expect(breaker.canAttempt()).toBe(true);
+    expect(breaker.consecutiveFailureCount).toBe(0);
+  });
+
+  it('re-opens on a failed half-open probe with a fresh cooldown', () => {
+    let now = 0;
+    const breaker = new CircuitBreaker({ threshold: 1, cooldownMs: 5_000, clock: () => now });
+    breaker.recordFailure();
+    expect(breaker.currentState()).toBe('open');
+
+    now = 6_000;
+    expect(breaker.currentState()).toBe('half-open');
+    expect(breaker.canAttempt()).toBe(true);
+    breaker.recordFailure();
+    expect(breaker.currentState()).toBe('open');
+    expect(breaker.canAttempt()).toBe(false);
+    expect(breaker.getRetryAfterSeconds()).toBe(5);
+
+    now = 10_999;
+    expect(breaker.currentState()).toBe('open');
+    now = 11_000;
+    expect(breaker.currentState()).toBe('half-open');
+    expect(breaker.canAttempt()).toBe(true);
+    breaker.recordSuccess();
+    expect(breaker.currentState()).toBe('closed');
+  });
+
+  it('stays closed when the threshold is disabled', () => {
+    let now = 0;
+    const breaker = new CircuitBreaker({ threshold: 0, clock: () => now });
+    for (let i = 0; i < 10; i += 1) breaker.recordFailure();
+    expect(breaker.currentState()).toBe('closed');
+    expect(breaker.canAttempt()).toBe(true);
+    breaker.recordSuccess();
+    now = 1_000;
+    expect(breaker.currentState()).toBe('closed');
   });
 });
 
@@ -1803,6 +2210,68 @@ describe('upstream circuit breaker', () => {
 
     await app.close();
   });
+
+  it('admits only one half-open probe and fails concurrent requests fast without charging quota', async () => {
+    let now = NOW * 1000;
+    const clock = () => now;
+
+    let fail = true;
+    let hold = false;
+    let release!: (response: Response) => void;
+    const { impl, calls } = stubFetch(() => {
+      if (fail) throw new Error('ECONNREFUSED');
+      if (hold) {
+        return new Promise<Response>((resolve) => {
+          release = resolve;
+        });
+      }
+      return okJson({ ok: true });
+    });
+
+    const verifier = new LeaseVerifier({
+      provider: { getLeaseState: async () => leaseState({ callsLimit: 10 }) },
+      clock,
+    });
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier,
+      fetchImpl: impl,
+      circuitBreakerThreshold: 1,
+      circuitBreakerCooldownMs: 5_000,
+      clock,
+    });
+    const token = mintToken();
+    const headers = { authorization: `Bearer ${token}` };
+
+    // Open the circuit.
+    expect((await app.inject({ method: 'GET', url: '/v1/data', headers })).statusCode).toBe(502);
+    expect((await app.inject({ method: 'GET', url: '/v1/data', headers })).statusCode).toBe(503);
+    expect(calls).toHaveLength(1);
+
+    // Cooldown elapses -> half-open; upstream recovered but the probe is held open.
+    now += 6_000;
+    fail = false;
+    hold = true;
+    const probePromise = app.inject({ method: 'GET', url: '/v1/data', headers });
+    await vi.waitFor(() => expect(calls).toHaveLength(2));
+
+    const denied = await app.inject({ method: 'GET', url: '/v1/data', headers });
+    expect(denied.statusCode).toBe(503);
+    expect(denied.headers['retry-after']).toBe('1');
+    expect(denied.json()).toMatchObject({ error: 'upstream_unavailable' });
+    expect(calls).toHaveLength(2);
+    expect(verifier.localCalls('lease-1')).toBe(2); // failed request + probe only
+
+    // The probe succeeds and closes the circuit; normal traffic resumes.
+    hold = false;
+    release(okJson({ ok: true }));
+    expect((await probePromise).statusCode).toBe(200);
+    expect((await app.inject({ method: 'GET', url: '/v1/data', headers })).statusCode).toBe(200);
+    expect(calls).toHaveLength(3);
+    expect(verifier.localCalls('lease-1')).toBe(3);
+
+    await app.close();
+  });
 });
 
 describe('rate limit integration (429 Retry-After)', () => {
@@ -1879,5 +2348,758 @@ describe('resolveConfig for rate limit, service id, and circuit breaker', () => 
     expect(resolveConfig({ ...baseEnv, KEYLEASE_CIRCUIT_BREAKER_COOLDOWN_MS: '5000' }).circuitBreakerCooldownMs).toBe(5000);
     expect(() => resolveConfig({ ...baseEnv, KEYLEASE_CIRCUIT_BREAKER_COOLDOWN_MS: '0' })).toThrow(ProxyConfigError);
     expect(() => resolveConfig({ ...baseEnv, KEYLEASE_CIRCUIT_BREAKER_COOLDOWN_MS: '-10' })).toThrow(ProxyConfigError);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #213: x-request-id sanitisation
+// ─────────────────────────────────────────────────────────────────────────────
+describe('x-request-id sanitisation (#213)', () => {
+  function setup() {
+    const { impl, calls } = stubFetch(() => okJson({ ok: true }));
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState() }),
+      fetchImpl: impl,
+    });
+    return { app, calls };
+  }
+
+  it('accepts ids matching [A-Za-z0-9._:-] up to 128 chars', async () => {
+    const { app } = setup();
+    const safe = 'req-abc.123:XYZ-ok';
+    const res = await app.inject({
+      method: 'GET', url: '/',
+      headers: { authorization: `Bearer ${mintToken()}`, 'x-request-id': safe },
+    });
+    expect(res.headers['x-request-id']).toBe(safe);
+    await app.close();
+  });
+
+  it('replaces ids containing CRLF or control characters with a UUID', async () => {
+    const { app } = setup();
+    for (const bad of ['req\r\ninjected', 'req\x00null', 'req\ttab']) {
+      const res = await app.inject({
+        method: 'GET', url: '/',
+        headers: { authorization: `Bearer ${mintToken()}`, 'x-request-id': bad },
+      });
+      expect(res.headers['x-request-id']).not.toBe(bad);
+      expect(res.headers['x-request-id']).toMatch(/^[0-9a-f-]{36}$/);
+    }
+    await app.close();
+  });
+
+  it('replaces ids longer than 128 characters', async () => {
+    const { app } = setup();
+    const long = 'a'.repeat(129);
+    const res = await app.inject({
+      method: 'GET', url: '/',
+      headers: { authorization: `Bearer ${mintToken()}`, 'x-request-id': long },
+    });
+    expect(res.headers['x-request-id']).not.toBe(long);
+    expect(res.headers['x-request-id']).toMatch(/^[0-9a-f-]{36}$/);
+    await app.close();
+  });
+
+  it('applies the same value to both the upstream forwarded header and the response', async () => {
+    const { app, calls } = setup();
+    const id = 'my-request:123';
+    const res = await app.inject({
+      method: 'GET', url: '/',
+      headers: { authorization: `Bearer ${mintToken()}`, 'x-request-id': id },
+    });
+    const forwarded = (calls[0]?.init as { headers: Record<string, string> }).headers['x-request-id'];
+    expect(res.headers['x-request-id']).toBe(id);
+    expect(forwarded).toBe(id);
+    await app.close();
+  });
+
+  it('rejects ids with characters outside the allowed set (tilde, plus, slash)', async () => {
+    const { app } = setup();
+    for (const bad of ['req~id', 'req+id', 'req/id', 'req=id']) {
+      const res = await app.inject({
+        method: 'GET', url: '/',
+        headers: { authorization: `Bearer ${mintToken()}`, 'x-request-id': bad },
+      });
+      expect(res.headers['x-request-id']).not.toBe(bad);
+      expect(res.headers['x-request-id']).toMatch(/^[0-9a-f-]{36}$/);
+    }
+    await app.close();
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #212: Cache-Control: no-store on error responses
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Cache-Control: no-store on error responses (#212)', () => {
+  it('applyNoCacheToErrorReply sets the header when absent', () => {
+    const headers: Record<string, string> = {};
+    const fakeReply = {
+      hasHeader: (k: string) => k in headers,
+      header: (k: string, v: string) => { headers[k] = v; return fakeReply; },
+    };
+    applyNoCacheToErrorReply(fakeReply as never);
+    expect(headers['cache-control']).toBe('no-store');
+  });
+
+  it('applyNoCacheToErrorReply does not overwrite an existing Cache-Control', () => {
+    const headers: Record<string, string> = { 'cache-control': 'max-age=60' };
+    const fakeReply = {
+      hasHeader: (k: string) => k in headers,
+      header: (k: string, v: string) => { headers[k] = v; return fakeReply; },
+    };
+    applyNoCacheToErrorReply(fakeReply as never);
+    expect(headers['cache-control']).toBe('max-age=60');
+  });
+
+  it('sets Cache-Control: no-store on 401 (missing token)', async () => {
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState() }),
+    });
+    const res = await app.inject({ method: 'GET', url: '/data' });
+    expect(res.statusCode).toBe(401);
+    expect(res.headers['cache-control']).toBe('no-store');
+    await app.close();
+  });
+
+  it('sets Cache-Control: no-store on 403 (quota exhausted)', async () => {
+    const { impl } = stubFetch(() => okJson({ ok: true }));
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState({ callsLimit: 1 }) }),
+      fetchImpl: impl,
+    });
+    const headers = { authorization: `Bearer ${mintToken()}` };
+    await app.inject({ method: 'GET', url: '/data', headers });
+    const res = await app.inject({ method: 'GET', url: '/data', headers });
+    expect(res.statusCode).toBe(403);
+    expect(res.headers['cache-control']).toBe('no-store');
+    await app.close();
+  });
+
+  it('sets Cache-Control: no-store on 503 (upstream circuit breaker open)', async () => {
+    const { impl } = stubFetch(() => { throw new Error('down'); });
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState({ callsLimit: 100 }) }),
+      fetchImpl: impl,
+      circuitBreakerThreshold: 1,
+    });
+    const headers = { authorization: `Bearer ${mintToken()}` };
+    await app.inject({ method: 'GET', url: '/data', headers });
+    const res = await app.inject({ method: 'GET', url: '/data', headers });
+    expect(res.statusCode).toBe(503);
+    expect(res.json()).toMatchObject({ error: 'upstream_unavailable' });
+    expect(res.headers['cache-control']).toBe('no-store');
+    await app.close();
+  });
+
+  it('sets Cache-Control: no-store on 503 (overloaded)', async () => {
+    let release!: () => void;
+    const { impl } = stubFetch(() => new Promise<Response>(r => { release = () => r(okJson({ ok: true })); }));
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState({ callsLimit: 100 }) }),
+      fetchImpl: impl,
+      maxInFlight: 1,
+    });
+    const headers = { authorization: `Bearer ${mintToken()}` };
+    const first = app.inject({ method: 'GET', url: '/data', headers });
+    await vi.waitFor(() => expect(release).toBeDefined());
+    const shed = await app.inject({ method: 'GET', url: '/data', headers });
+    expect(shed.statusCode).toBe(503);
+    expect(shed.json()).toMatchObject({ error: 'overloaded' });
+    expect(shed.headers['cache-control']).toBe('no-store');
+    release();
+    await first;
+    await app.close();
+  });
+
+  it('does not set Cache-Control: no-store on successful upstream responses', async () => {
+    const { impl } = stubFetch(() => okJson({ ok: true }));
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState() }),
+      fetchImpl: impl,
+    });
+    const res = await app.inject({
+      method: 'GET', url: '/data',
+      headers: { authorization: `Bearer ${mintToken()}` },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.headers['cache-control']).toBeUndefined();
+    await app.close();
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #210: W3C traceparent / tracestate forwarding
+// ─────────────────────────────────────────────────────────────────────────────
+describe('validateTraceparent (#210)', () => {
+  it('accepts a valid traceparent', () => {
+    const valid = '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01';
+    expect(validateTraceparent(valid)).toBe(valid);
+  });
+
+  it('lowercases a valid traceparent with uppercase hex', () => {
+    const upper = '00-4BF92F3577B34DA6A3CE929D0E0E4736-00F067AA0BA902B7-01';
+    expect(validateTraceparent(upper)).toBe(upper.toLowerCase());
+  });
+
+  it('rejects an all-zero trace-id', () => {
+    expect(validateTraceparent('00-00000000000000000000000000000000-00f067aa0ba902b7-01')).toBeUndefined();
+  });
+
+  it('rejects malformed strings', () => {
+    for (const bad of [
+      'not-a-traceparent',
+      '00-short-00f067aa0ba902b7-01',
+      '00-4bf92f3577b34da6a3ce929d0e0e4736-tooshort-01',
+      '',
+      undefined,
+    ]) {
+      expect(validateTraceparent(bad as string)).toBeUndefined();
+    }
+  });
+});
+
+describe('generateTraceparent (#210)', () => {
+  it('generates a valid W3C traceparent', () => {
+    const tp = generateTraceparent();
+    expect(validateTraceparent(tp)).toBe(tp);
+  });
+
+  it('generates unique values', () => {
+    const a = generateTraceparent();
+    const b = generateTraceparent();
+    expect(a).not.toBe(b);
+  });
+});
+
+describe('trace header forwarding (#210)', () => {
+  it('forwards a valid inbound traceparent when forwardTraceHeaders is true', async () => {
+    const { impl, calls } = stubFetch(() => okJson({ ok: true }));
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState() }),
+      fetchImpl: impl,
+      forwardTraceHeaders: true,
+    });
+    const tp = '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01';
+    const ts = 'rojo=00f067aa0ba902b7';
+    await app.inject({
+      method: 'GET', url: '/data',
+      headers: { authorization: `Bearer ${mintToken()}`, traceparent: tp, tracestate: ts },
+    });
+    const fwdHeaders = (calls[0]?.init as { headers: Record<string, string> }).headers;
+    expect(fwdHeaders['traceparent']).toBe(tp);
+    expect(fwdHeaders['tracestate']).toBe(ts);
+    await app.close();
+  });
+
+  it('generates a fresh traceparent when none is supplied', async () => {
+    const { impl, calls } = stubFetch(() => okJson({ ok: true }));
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState() }),
+      fetchImpl: impl,
+      forwardTraceHeaders: true,
+    });
+    await app.inject({
+      method: 'GET', url: '/data',
+      headers: { authorization: `Bearer ${mintToken()}` },
+    });
+    const fwdHeaders = (calls[0]?.init as { headers: Record<string, string> }).headers;
+    expect(fwdHeaders['traceparent']).toBeDefined();
+    expect(validateTraceparent(fwdHeaders['traceparent'])).toBeTruthy();
+    await app.close();
+  });
+
+  it('replaces an invalid inbound traceparent with a fresh one', async () => {
+    const { impl, calls } = stubFetch(() => okJson({ ok: true }));
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState() }),
+      fetchImpl: impl,
+      forwardTraceHeaders: true,
+    });
+    await app.inject({
+      method: 'GET', url: '/data',
+      headers: { authorization: `Bearer ${mintToken()}`, traceparent: 'invalid-garbage' },
+    });
+    const fwdHeaders = (calls[0]?.init as { headers: Record<string, string> }).headers;
+    expect(fwdHeaders['traceparent']).not.toBe('invalid-garbage');
+    expect(validateTraceparent(fwdHeaders['traceparent'])).toBeTruthy();
+    await app.close();
+  });
+
+  it('does not forward trace headers when forwardTraceHeaders is false (default)', async () => {
+    const { impl, calls } = stubFetch(() => okJson({ ok: true }));
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState() }),
+      fetchImpl: impl,
+    });
+    const tp = '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01';
+    await app.inject({
+      method: 'GET', url: '/data',
+      headers: { authorization: `Bearer ${mintToken()}`, traceparent: tp },
+    });
+    const fwdHeaders = (calls[0]?.init as { headers: Record<string, string> }).headers;
+    expect(fwdHeaders['traceparent']).toBeUndefined();
+    await app.close();
+  });
+
+  it('resolves KEYLEASE_FORWARD_TRACE_HEADERS in config', () => {
+    const base = { KEYLEASE_UPSTREAM_URL: 'https://api.example.com' };
+    expect(resolveConfig(base).forwardTraceHeaders).toBe(false);
+    expect(resolveConfig({ ...base, KEYLEASE_FORWARD_TRACE_HEADERS: 'true' }).forwardTraceHeaders).toBe(true);
+    expect(resolveConfig({ ...base, KEYLEASE_FORWARD_TRACE_HEADERS: 'false' }).forwardTraceHeaders).toBe(false);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #215: quota batch/flush counters in /metrics
+// ─────────────────────────────────────────────────────────────────────────────
+describe('quota metrics in /metrics (#215)', () => {
+  it('renders quota counters and gauges when a quotaSink is provided', async () => {
+    const { impl } = stubFetch(() => okJson({ ok: true }));
+    const { OnChainQuota } = await import('./quota.js');
+    const committer = { useCalls: vi.fn(async () => ({})) };
+    const quotaSink = new OnChainQuota({ committer, batchSize: 100, flushIntervalMs: 0 });
+
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState() }),
+      fetchImpl: impl,
+      metricsEnabled: true,
+      quotaSink,
+    });
+
+    // Trigger some quota activity
+    quotaSink.record('lease-1');
+    quotaSink.record('lease-1');
+    await quotaSink.flush();
+    quotaSink.record('lease-2');
+
+    const res = await app.inject({ method: 'GET', url: '/metrics' });
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toContain('keylease_quota_flush_successes_total');
+    expect(res.body).toContain('keylease_quota_flush_failures_total');
+    expect(res.body).toContain('keylease_quota_pending_calls');
+    expect(res.body).toContain('keylease_quota_pending_leases');
+    // After flush, 2 successful commits; 1 pending call in new batch
+    expect(res.body).toContain('keylease_quota_flush_successes_total 1');
+    expect(res.body).toContain('keylease_quota_flush_failures_total 0');
+    expect(res.body).toContain('keylease_quota_pending_calls 1');
+    expect(res.body).toContain('keylease_quota_pending_leases 1');
+
+    await quotaSink.close();
+    await app.close();
+  });
+
+  it('omits quota metrics when no quotaSink is configured', async () => {
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState() }),
+      metricsEnabled: true,
+    });
+    const res = await app.inject({ method: 'GET', url: '/metrics' });
+    expect(res.statusCode).toBe(200);
+    expect(res.body).not.toContain('keylease_quota_flush_successes_total');
+    await app.close();
+  });
+});
+
+describe('problem+json error bodies', () => {
+  it('returns application/problem+json when enabled', async () => {
+    const { impl } = stubFetch(() => okJson({ upstream: true }));
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState() }),
+      fetchImpl: impl,
+      problemJson: true,
+    });
+
+    const res = await app.inject({ method: 'GET', url: '/v1/weather' });
+
+    expect(res.statusCode).toBe(401);
+    expect(res.headers['content-type']).toContain('application/problem+json');
+    const body = res.json();
+    expect(body.type).toContain('missing_token');
+    expect(body.title).toBe('Missing token');
+    expect(body.status).toBe(401);
+    expect(body.detail).toBeDefined();
+    await app.close();
+  });
+
+  it('keeps the legacy JSON shape by default', async () => {
+    const { impl } = stubFetch(() => okJson({ upstream: true }));
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState() }),
+      fetchImpl: impl,
+    });
+
+    const res = await app.inject({ method: 'GET', url: '/v1/weather' });
+
+    expect(res.statusCode).toBe(401);
+    expect(res.headers['content-type']).toContain('application/json');
+    expect(res.json()).toMatchObject({ error: 'missing_token' });
+    await app.close();
+  });
+});
+
+describe('problem+json payload too large', () => {
+  it('returns application/problem+json when enabled', async () => {
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState() }),
+      maxBodyBytes: 10,
+      problemJson: true,
+    });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/v1/upload',
+      headers: { 'content-type': 'application/octet-stream' },
+      payload: Buffer.alloc(11, 'a'),
+    });
+
+    expect(res.statusCode).toBe(413);
+    expect(res.headers['content-type']).toContain('application/problem+json');
+    const body = res.json();
+    expect(body.type).toContain('payload_too_large');
+    expect(body.status).toBe(413);
+    await app.close();
+  });
+});
+
+describe('problem+json more errors', () => {
+  it('bad gateway', async () => {
+    const { impl } = stubFetch(() => { throw new Error('ECONNREFUSED'); });
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState() }),
+      fetchImpl: impl,
+      problemJson: true,
+    });
+    const res = await app.inject({
+      method: 'GET',
+      url: '/v1/data',
+      headers: { authorization: `Bearer ${mintToken()}` },
+    });
+    expect(res.statusCode).toBe(502);
+    expect(res.headers['content-type']).toContain('application/problem+json');
+    expect(res.json().type).toContain('bad_gateway');
+    await app.close();
+  });
+
+  it('gateway timeout', async () => {
+    const { impl } = stubFetch(() => { throw Object.assign(new Error('operation timed out'), { name: 'TimeoutError' }); });
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState() }),
+      fetchImpl: impl,
+      problemJson: true,
+    });
+    const res = await app.inject({
+      method: 'GET',
+      url: '/v1/data',
+      headers: { authorization: `Bearer ${mintToken()}` },
+    });
+    expect(res.statusCode).toBe(504);
+    expect(res.headers['content-type']).toContain('application/problem+json');
+    expect(res.json().type).toContain('gateway_timeout');
+    await app.close();
+  });
+
+  it('upgrade required', async () => {
+    const { impl } = stubFetch(() => okJson({ ok: true }));
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState() }),
+      fetchImpl: impl,
+      problemJson: true,
+    });
+    const res = await app.inject({
+      method: 'GET',
+      url: '/v1/data',
+      headers: { authorization: `Bearer ${mintToken()}`, connection: 'upgrade', upgrade: 'websocket' },
+    });
+    expect(res.statusCode).toBe(426);
+    expect(res.headers['content-type']).toContain('application/problem+json');
+    expect(res.json().type).toContain('upgrade_required');
+    await app.close();
+  });
+});
+
+describe('denial warn logs include safe identifiers without tokens (#217)', () => {
+  it('logs leaseId and consumer at warn level for denied requests and never logs the token', async () => {
+    const warnings: Array<{ obj: Record<string, unknown>; msg: string | undefined }> = [];
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState({ active: false }) }),
+      fetchImpl: stubFetch(() => okJson({ ok: true })).impl,
+    });
+    app.log.warn = ((obj: unknown, msg?: string) => {
+      warnings.push({ obj: obj as Record<string, unknown>, msg });
+    }) as typeof app.log.warn;
+
+    const token = mintToken('lease-warn-1', consumer);
+    const res = await app.inject({
+      method: 'GET',
+      url: '/v1/protected',
+      headers: { authorization: `Bearer ${token}` },
+    });
+
+    expect(res.statusCode).toBe(403);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]?.msg).toBe('request denied by lease verifier');
+    expect(warnings[0]?.obj).toMatchObject({
+      reason: 'lease_inactive',
+      leaseId: 'lease-warn-1',
+      consumer: consumer.publicKey(),
+    });
+    const serialized = JSON.stringify(warnings[0]?.obj);
+    expect(serialized).not.toContain(token);
+    expect(serialized.toLowerCase()).not.toContain('authorization');
+    await app.close();
+  });
+
+  it('logs malformed token denials at warn level without throwing or leaking raw bearer values', async () => {
+    const warnings: Array<{ obj: Record<string, unknown>; msg: string | undefined }> = [];
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState() }),
+      fetchImpl: stubFetch(() => okJson({ ok: true })).impl,
+    });
+    app.log.warn = ((obj: unknown, msg?: string) => {
+      warnings.push({ obj: obj as Record<string, unknown>, msg });
+    }) as typeof app.log.warn;
+
+    const rawSecret = 'super-malformed-bearer-secret-value';
+    const res = await app.inject({
+      method: 'GET',
+      url: '/v1/protected',
+      headers: { authorization: `Bearer ${rawSecret}` },
+    });
+
+    expect(res.statusCode).toBe(401);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]?.obj).toMatchObject({ reason: 'invalid_token' });
+    expect(warnings[0]?.obj['leaseId']).toBeUndefined();
+    expect(warnings[0]?.obj['consumer']).toBeUndefined();
+    const serialized = JSON.stringify(warnings[0]?.obj);
+    expect(serialized).not.toContain(rawSecret);
+    expect(serialized.toLowerCase()).not.toContain('authorization');
+    await app.close();
+  });
+
+  it('extracts safe identifiers at warn level even when a custom verifier omits them', async () => {
+    const warnings: Array<{ obj: Record<string, unknown>; msg: string | undefined }> = [];
+    const token = mintToken('lease-mock-1', consumer);
+    const mockVerifier = {
+      cacheTtlMs: 30_000,
+      serviceId: 'weather-api',
+      verifyAuthorization: async () => ({
+        ok: false as const,
+        status: 403 as const,
+        reason: 'quota_exhausted' as const,
+        message: 'quota exhausted',
+      }),
+      isReady: async () => true,
+      stats: () => ({
+        cache: { hits: 0, misses: 0, evictions: 0, size: 0 },
+        denials: { hits: 0, misses: 0, evictions: 0, size: 0 },
+        denialsByReason: {},
+        rpcCalls: 0,
+        counters: 0,
+      }),
+    } as unknown as LeaseVerifier;
+
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: mockVerifier,
+      fetchImpl: stubFetch(() => okJson({ ok: true })).impl,
+    });
+    app.log.warn = ((obj: unknown, msg?: string) => {
+      warnings.push({ obj: obj as Record<string, unknown>, msg });
+    }) as typeof app.log.warn;
+
+    const res = await app.inject({
+      method: 'GET',
+      url: '/v1/protected',
+      headers: { authorization: `Bearer ${token}` },
+    });
+
+    expect(res.statusCode).toBe(403);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]?.obj).toMatchObject({
+      reason: 'quota_exhausted',
+      leaseId: 'lease-mock-1',
+      consumer: consumer.publicKey(),
+    });
+    expect(JSON.stringify(warnings[0]?.obj)).not.toContain(token);
+    await app.close();
+  });
+});
+
+describe('per-lease concurrent request limit (#208)', () => {
+  function makeConcurrentServer(maxConcurrentPerLease: number) {
+    const leases = new Map<string, LeaseState>([
+      ['lease-a', leaseState({ leaseId: 'lease-a', callsLimit: 100 })],
+      ['lease-b', leaseState({ leaseId: 'lease-b', callsLimit: 100 })],
+    ]);
+    const releases: Array<{ url: string; resolve: () => void }> = [];
+    const { impl, calls } = stubFetch(
+      (url) =>
+        new Promise<Response>((resolve) => {
+          releases.push({ url, resolve: () => resolve(okJson({ ok: true, url })) });
+        }),
+    );
+    const verifier = makeVerifier({
+      getLeaseState: async (leaseId) => {
+        const lease = leases.get(leaseId);
+        if (!lease) throw Object.assign(new Error('not found'), { name: 'LeaseNotFoundError' });
+        return lease;
+      },
+    });
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier,
+      fetchImpl: impl,
+      maxConcurrentPerLease,
+    });
+    const send = (leaseId: string, path = '/v1/data') =>
+      app.inject({
+        method: 'GET',
+        url: path,
+        headers: { authorization: `Bearer ${mintToken(leaseId)}` },
+      });
+    return { app, verifier, calls, releases, send };
+  }
+
+  it('denies over-limit requests for one lease with 429 and Retry-After: 1 without blocking another lease', async () => {
+    const { app, verifier, calls, releases, send } = makeConcurrentServer(1);
+
+    const reqA1 = send('lease-a', '/a1');
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+
+    // Second concurrent request for lease-a is rejected without charging quota
+    const reqA2 = await send('lease-a', '/a2');
+    expect(reqA2.statusCode).toBe(429);
+    expect(reqA2.headers['retry-after']).toBe('1');
+    expect(reqA2.headers['cache-control']).toBe('no-store');
+    expect(reqA2.json()).toMatchObject({ error: 'concurrent_limit_exceeded' });
+    expect(verifier.localCalls('lease-a')).toBe(1);
+    expect(calls).toHaveLength(1);
+
+    // A different lease is unaffected and proceeds concurrently
+    const reqB1 = send('lease-b', '/b1');
+    await vi.waitFor(() => expect(calls).toHaveLength(2));
+
+    releases.forEach((r) => r.resolve());
+    expect((await reqA1).statusCode).toBe(200);
+    expect((await reqB1).statusCode).toBe(200);
+
+    // After lease-a completes, its slot is released for the next request
+    const reqA3 = send('lease-a', '/a3');
+    await vi.waitFor(() => expect(calls).toHaveLength(3));
+    releases[2]!.resolve();
+    expect((await reqA3).statusCode).toBe(200);
+
+    await app.close();
+  });
+
+  it('releases the per-lease slot when the upstream request fails', async () => {
+    let fail = true;
+    const { impl } = stubFetch(async () => {
+      if (fail) throw new Error('boom');
+      return okJson({ recovered: true });
+    });
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState({ callsLimit: 10 }) }),
+      fetchImpl: impl,
+      maxConcurrentPerLease: 1,
+    });
+
+    const first = await app.inject({
+      method: 'GET',
+      url: '/v1/data',
+      headers: { authorization: `Bearer ${mintToken()}` },
+    });
+    expect(first.statusCode).toBe(502);
+
+    fail = false;
+    const second = await app.inject({
+      method: 'GET',
+      url: '/v1/data',
+      headers: { authorization: `Bearer ${mintToken()}` },
+    });
+    expect(second.statusCode).toBe(200);
+    await app.close();
+  });
+
+  it('treats 0 as unlimited', async () => {
+    const { app, calls, releases, send } = makeConcurrentServer(0);
+    const pending = [send('lease-a', '/1'), send('lease-a', '/2'), send('lease-a', '/3')];
+    await vi.waitFor(() => expect(calls).toHaveLength(3));
+    releases.forEach((r) => r.resolve());
+    for (const res of await Promise.all(pending)) {
+      expect(res.statusCode).toBe(200);
+    }
+    await app.close();
+  });
+
+  it('enforces the limit via fallback when a mock verifier ignores checkAdmitted', async () => {
+    const releases: Array<() => void> = [];
+    const { impl, calls } = stubFetch(
+      () =>
+        new Promise<Response>((resolve) => {
+          releases.push(() => resolve(okJson({ ok: true })));
+        }),
+    );
+    const mockVerifier = {
+      cacheTtlMs: 30_000,
+      serviceId: 'weather-api',
+      verifyAuthorization: async () => ({
+        ok: true as const,
+        lease: leaseState({ leaseId: 'lease-fallback' }),
+        payload: { v: 1, lease_id: 'lease-fallback', consumer: consumer.publicKey(), iat: NOW, exp: NOW + 3_600 },
+        remainingCalls: 9,
+      }),
+      isReady: async () => true,
+      stats: () => ({}),
+    } as unknown as LeaseVerifier;
+
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: mockVerifier,
+      fetchImpl: impl,
+      maxConcurrentPerLease: 1,
+    });
+
+    const first = app.inject({
+      method: 'GET',
+      url: '/v1/data',
+      headers: { authorization: `Bearer ${mintToken('lease-fallback')}` },
+    });
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+
+    const second = await app.inject({
+      method: 'GET',
+      url: '/v1/data',
+      headers: { authorization: `Bearer ${mintToken('lease-fallback')}` },
+    });
+    expect(second.statusCode).toBe(429);
+    expect(second.headers['retry-after']).toBe('1');
+    expect(second.json()).toMatchObject({ error: 'concurrent_limit_exceeded' });
+
+    releases[0]!();
+    expect((await first).statusCode).toBe(200);
+    await app.close();
   });
 });

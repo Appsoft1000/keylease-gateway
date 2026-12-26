@@ -1,0 +1,31 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: keylease-proxy-config
+  labels:
+    app.kubernetes.io/name: keylease-proxy
+    app.kubernetes.io/component: proxy
+data:
+  # Public, non-secret configuration. Replace the upstream URL, network and
+  # contract id with the values for your deployment.
+  KEYLEASE_UPSTREAM_URL: https://api.example.com
+  KEYLEASE_NETWORK: testnet
+  KEYLEASE_CONTRACT_ID: CC2YHTV3ZOFZJGQ5ACJAZRY46JDAF4ZUWOBMFZTSMQAFIW4UOXDA3KRC
+  KEYLEASE_SERVICE_ID: weather-api
+
+  # Listen address. The container image already defaults to 0.0.0.0:8080;
+  # they are set explicitly so the Service and the probes stay in step.
+  HOST: 0.0.0.0
+  PORT: "8080"
+
+  # Accounting and lifecycle tuning. KEYLEASE_SHUTDOWN_TIMEOUT_MS must stay
+  # below terminationGracePeriodSeconds in deployment.yaml.
+  KEYLEASE_CACHE_TTL_MS: "30000"
+  KEYLEASE_QUOTA_BATCH: "50"
+  KEYLEASE_QUOTA_FLUSH_MS: "10000"
+  KEYLEASE_SHUTDOWN_TIMEOUT_MS: "10000"
+
+  # Admission and observability.
+  KEYLEASE_MAX_INFLIGHT: "1024"
+  KEYLEASE_MAX_CONCURRENT_PER_LEASE: "8"
+  KEYLEASE_METRICS_ENABLED: "true"

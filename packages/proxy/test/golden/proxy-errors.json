@@ -1,0 +1,110 @@
+[
+  {
+    "name": "upgrade_required",
+    "status": 426,
+    "body": {
+      "error": "upgrade_required",
+      "message": "protocol upgrades (e.g. WebSocket) are not supported by this proxy"
+    },
+    "headers": {
+      "content-type": "application/json; charset=utf-8",
+      "connection": "Upgrade",
+      "upgrade": "HTTP/1.1"
+    }
+  },
+  {
+    "name": "method_not_allowed",
+    "status": 405,
+    "body": {
+      "error": "method_not_allowed",
+      "message": "method TRACE is not allowed; allowed methods: GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS"
+    },
+    "headers": {
+      "content-type": "application/json; charset=utf-8",
+      "allow": "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS"
+    }
+  },
+  {
+    "name": "bad_gateway",
+    "status": 502,
+    "body": {
+      "error": "bad_gateway",
+      "message": "upstream is unreachable"
+    },
+    "headers": {
+      "content-type": "application/json; charset=utf-8"
+    }
+  },
+  {
+    "name": "gateway_timeout",
+    "status": 504,
+    "body": {
+      "error": "gateway_timeout",
+      "message": "upstream did not respond in time"
+    },
+    "headers": {
+      "content-type": "application/json; charset=utf-8"
+    }
+  },
+  {
+    "name": "verification_unavailable_readyz",
+    "status": 503,
+    "body": {
+      "error": "verification_unavailable",
+      "message": "verifier has no cached, reachable state"
+    },
+    "headers": {
+      "content-type": "application/json; charset=utf-8",
+      "retry-after": "30"
+    }
+  },
+  {
+    "name": "payload_too_large",
+    "status": 413,
+    "body": {
+      "error": "payload_too_large",
+      "message": "Request body is too large"
+    },
+    "headers": {
+      "content-type": "application/json; charset=utf-8"
+    }
+  },
+  {
+    "name": "overloaded",
+    "status": 503,
+    "body": {
+      "error": "overloaded",
+      "message": "too many in-flight upstream requests; retry shortly"
+    },
+    "headers": {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      "retry-after": "1"
+    }
+  },
+  {
+    "name": "upstream_unavailable",
+    "status": 503,
+    "body": {
+      "error": "upstream_unavailable",
+      "message": "upstream circuit breaker is open"
+    },
+    "headers": {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      "retry-after": "10"
+    }
+  },
+  {
+    "name": "internal_server_error",
+    "status": 500,
+    "body": {
+      "statusCode": 500,
+      "error": "Internal Server Error",
+      "message": "simulated unexpected verifier failure"
+    },
+    "headers": {
+      "content-type": "application/json; charset=utf-8"
+    }
+  }
+]

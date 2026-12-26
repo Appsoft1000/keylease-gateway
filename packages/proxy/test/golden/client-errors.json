@@ -1,0 +1,34 @@
+[
+  {
+    "name": "bad_request",
+    "code": "UNKNOWN",
+    "status": 400,
+    "reason": "Bad Request",
+    "body": {
+      "error": "Bad Request",
+      "message": "Client Error",
+      "statusCode": 400
+    }
+  },
+  {
+    "name": "request_timeout",
+    "code": "ERR_HTTP_REQUEST_TIMEOUT",
+    "status": 408,
+    "reason": "Request Timeout",
+    "body": {
+      "error": "request_timeout",
+      "message": "request did not complete within the configured timeout"
+    }
+  },
+  {
+    "name": "header_overflow",
+    "code": "HPE_HEADER_OVERFLOW",
+    "status": 431,
+    "reason": "Request Header Fields Too Large",
+    "body": {
+      "error": "Request Header Fields Too Large",
+      "message": "Exceeded maximum allowed HTTP header size",
+      "statusCode": 431
+    }
+  }
+]

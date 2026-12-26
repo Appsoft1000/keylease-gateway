@@ -89,8 +89,8 @@ jobs:
             --exclude-dir='^target$' \
             --exclude-dir='^test_snapshots$' \
             --exclude-dir='^\.pnpm-store$' \
-            . >"$report" 2>&1
-          status=$?
+            . 2>&1 | tee "$report" >/dev/null
+          status=${PIPESTATUS[0]}
           set -e
 
           if [ -s "$report" ]; then
@@ -227,4 +227,4 @@ jobs:
         with:
           command: check advisories
           manifest-path: contracts/keylease-core/Cargo.toml
-          config: contracts/keylease-core/deny.toml
+          arguments: --all-features --config contracts/keylease-core/deny.toml

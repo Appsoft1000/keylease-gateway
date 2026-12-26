@@ -1,0 +1,74 @@
+[
+  {
+    "reason": "missing_token",
+    "status": 401,
+    "message": "missing Authorization: Bearer <lease_token> header"
+  },
+  {
+    "reason": "invalid_authorization",
+    "status": 401,
+    "message": "authorization header must contain exactly one Bearer token"
+  },
+  {
+    "reason": "invalid_token",
+    "status": 401,
+    "message": "session token signature does not verify"
+  },
+  {
+    "reason": "token_expired",
+    "status": 401,
+    "message": "session token has expired"
+  },
+  {
+    "reason": "token_lifetime_exceeded",
+    "status": 401,
+    "message": "token lifetime exceeds the maximum of 31536000 seconds"
+  },
+  {
+    "reason": "token_lease_mismatch",
+    "status": 403,
+    "message": "token expiry does not match the lease expiry"
+  },
+  {
+    "reason": "lease_not_found",
+    "status": 403,
+    "message": "lease lease-1 does not exist on chain"
+  },
+  {
+    "reason": "verification_unavailable",
+    "status": 503,
+    "message": "unable to verify lease lease-1 over Soroban RPC",
+    "retryAfter": 30
+  },
+  {
+    "reason": "lease_inactive",
+    "status": 403,
+    "message": "lease has been revoked"
+  },
+  {
+    "reason": "lease_expired",
+    "status": 403,
+    "message": "lease has expired"
+  },
+  {
+    "reason": "consumer_mismatch",
+    "status": 403,
+    "message": "token consumer does not own this lease"
+  },
+  {
+    "reason": "quota_exhausted",
+    "status": 403,
+    "message": "lease quota exhausted (10 calls spent)"
+  },
+  {
+    "reason": "lease_service_mismatch",
+    "status": 403,
+    "message": "lease is for service \"weather-api\", expected \"another-service\""
+  },
+  {
+    "reason": "rate_limited",
+    "status": 429,
+    "message": "rate limit of 10 req/min exceeded for lease lease-1",
+    "retryAfter": 17
+  }
+]
