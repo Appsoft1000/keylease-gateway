@@ -99,6 +99,9 @@ jobs:
       - name: Lint
         run: pnpm lint
 
+      - name: Check proxy environment documentation
+        run: pnpm check:proxy-env-docs
+
       # One step per package, so a failure names the package and each
       # tsconfig is compiled on its own. The CLI goes first: the proxy
       # type-checks against the CLI's emitted .d.ts files. --fail-if-no-match
@@ -187,7 +190,7 @@ jobs:
               echo "::error::proxy exited before it started listening"
               exit 1
             fi
-            port="$(sed -n 's/.*"msg":"listening on http:\/\/127\.0\.0\.1:\([0-9]\{1,5\}\)".*/\1/p' "$stdout_log" | head -n1)"
+            port="$(sed -n 's/.*"msg":"[^"]*listening on http:\/\/127\.0\.0\.1:\([0-9]\{1,5\}\)".*/\1/p' "$stdout_log" | head -n1)"
             if [ -n "$port" ]; then
               break
             fi
@@ -258,6 +261,9 @@ jobs:
       # The package suites above do not include scripts/.
       - name: Check contract event docs
         run: pnpm exec vitest run scripts/event-schema-doc.test.mjs
+
+      - name: Test proxy env docs check
+        run: pnpm exec vitest run scripts/proxy-env-docs.test.mjs
 
       - name: Upload coverage summaries
         if: always()

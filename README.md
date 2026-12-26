@@ -1197,7 +1197,10 @@ guaranteeing `payable + refund == price_paid`.
 | `KEYLEASE_CIRCUIT_BREAKER_COOLDOWN_MS` | no | `30000` | Circuit breaker cooldown in milliseconds before probing upstream recovery (half-open state) |
 | `KEYLEASE_FORWARD_AUTH` | no | `false` | Forward the caller's bearer token upstream |
 | `KEYLEASE_FORWARD_HEADERS` | no | (empty) | Comma-separated additional request header names to forward upstream beyond the default allowlist |
+| `KEYLEASE_FORWARD_TRACE_HEADERS` | no | `false` | `true` to validate and forward W3C `traceparent` and `tracestate` headers upstream |
+| `KEYLEASE_PROBLEM_JSON` | no | `false` | `true` to return RFC 9457 `application/problem+json` error bodies; see [Proxy reference](docs/proxy-reference.md#error-codes) |
 | `KEYLEASE_METRICS_ENABLED` | no | `false` | Expose Prometheus metrics on `/metrics`; see [Proxy reference](docs/proxy-reference.md#prometheus-metrics) |
+| `KEYLEASE_ADMIN_TOKEN` | no | – | Bearer token that enables `POST /admin/cache/flush`; unset disables the endpoint |
 | `KEYLEASE_SHUTDOWN_TIMEOUT_MS` | no | `10000` | Graceful shutdown drain timeout in milliseconds |
 | `PORT` / `HOST` | no | `8080` / `0.0.0.0` | Listen address |
 
