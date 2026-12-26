@@ -1,6 +1,10 @@
 {
-  "cache hit: verify": 406.7726148879268,
-  "cache miss: verify": 428.53330619155906,
-  "quota record": 5908779.621831436,
-  "build upstream headers": 440661.72321460856
+  "build upstream headers": 365451.43,
+  "build upstream headers: large (136 headers)": 29044.00,
+  "build upstream headers: typical": 293736.30,
+  "cache hit: verify": 312.60,
+  "cache miss: verify": 336.59,
+  "quota record": 7152669.70,
+  "resolve upstream URL: long query (128 parameters)": 68973.03,
+  "resolve upstream URL: typical query": 536886.07
 }

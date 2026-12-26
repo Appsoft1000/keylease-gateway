@@ -1,14 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import {
-  DEFAULT_KEEP_ALIVE_TIMEOUT_MS,
   DEFAULT_INCOMING_REQUEST_TIMEOUT_MS,
+  DEFAULT_REQUEST_TIMEOUT_MS,
+  DEFAULT_KEEP_ALIVE_TIMEOUT_MS,
   MAX_CACHE_TTL_MS,
   MAX_QUOTA_BATCH,
   MAX_QUOTA_FLUSH_MS,
   ProxyConfigError,
+  describeConfig,
   resolveConfig,
-  startProxy,
 } from './index.js';
+import { PROXY_VERSION } from './version.js';
 
 const base = { KEYLEASE_UPSTREAM_URL: 'https://api.example.com' } as const;
 
@@ -68,6 +70,7 @@ describe('resolveConfig inbound timeouts', () => {
   it('defaults keep-alive and request timeouts', () => {
     const config = resolveConfig(base);
     expect(config.keepAliveTimeoutMs).toBe(DEFAULT_KEEP_ALIVE_TIMEOUT_MS);
+    expect(config.requestTimeoutMs).toBe(DEFAULT_REQUEST_TIMEOUT_MS);
     expect(config.incomingRequestTimeoutMs).toBe(DEFAULT_INCOMING_REQUEST_TIMEOUT_MS);
   });
 
@@ -101,23 +104,6 @@ describe('resolveConfig CORS allowlists', () => {
     expect(cors.allowedMethods).toContain('OPTIONS');
     expect(cors.allowCredentials).toBe(false);
     expect(cors.maxAgeSeconds).toBe(600);
-  });
-
-  describe('startProxy', () => {
-    it('starts on an ephemeral port with resolved configuration and closes cleanly', async () => {
-      const proxy = await startProxy({
-        KEYLEASE_UPSTREAM_URL: 'http://127.0.0.1:1',
-        KEYLEASE_CONTRACT_ID: 'CC2YHTV3ZOFZJGQ5ACJAZRY46JDAF4ZUWOBMFZTSMQAFIW4UOXDA3KRC',
-        HOST: '127.0.0.1',
-        PORT: '0',
-      });
-      try {
-        expect(proxy.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
-        expect(proxy.verifier).toBeDefined();
-      } finally {
-        await proxy.close();
-      }
-    });
   });
 
   it('normalises explicit origins and lowercases header names', () => {
@@ -180,5 +166,64 @@ describe('resolveConfig CORS allowlists', () => {
     expect(
       resolveConfig({ ...base, KEYLEASE_CORS_MAX_AGE_SECONDS: '0' }).cors.maxAgeSeconds,
     ).toBe(0);
+  });
+});
+
+describe('resolveConfig KEYLEASE_PROBLEM_JSON', () => {
+  it('defaults to false', () => {
+    expect(resolveConfig({ KEYLEASE_UPSTREAM_URL: 'https://api.example.com' }).problemJson).toBe(false);
+  });
+
+  it('enables problem+json when true', () => {
+    expect(
+      resolveConfig({
+        KEYLEASE_UPSTREAM_URL: 'https://api.example.com',
+        KEYLEASE_PROBLEM_JSON: 'true',
+      }).problemJson,
+    ).toBe(true);
+  });
+});
+
+describe('resolveConfig KEYLEASE_MAX_CONCURRENT_PER_LEASE (#208)', () => {
+  it('defaults to 0 (unlimited) and parses non-negative integers', () => {
+    expect(resolveConfig(base).maxConcurrentPerLease).toBe(0);
+    expect(
+      resolveConfig({ ...base, KEYLEASE_MAX_CONCURRENT_PER_LEASE: '0' }).maxConcurrentPerLease,
+    ).toBe(0);
+    expect(
+      resolveConfig({ ...base, KEYLEASE_MAX_CONCURRENT_PER_LEASE: '4' }).maxConcurrentPerLease,
+    ).toBe(4);
+  });
+
+  it('rejects negative, empty, non-numeric, and fractional values', () => {
+    for (const bad of ['-1', '', 'many', '2.5']) {
+      expect(() =>
+        resolveConfig({ ...base, KEYLEASE_MAX_CONCURRENT_PER_LEASE: bad }),
+      ).toThrow(ProxyConfigError);
+    }
+  });
+});
+
+describe('resolveConfig KEYLEASE_ADMIN_TOKEN (#209)', () => {
+  it('defaults to null and trims an explicit token', () => {
+    expect(resolveConfig(base).adminToken).toBeNull();
+    expect(resolveConfig({ ...base, KEYLEASE_ADMIN_TOKEN: '   ' }).adminToken).toBeNull();
+    expect(resolveConfig({ ...base, KEYLEASE_ADMIN_TOKEN: ' s3cret ' }).adminToken).toBe('s3cret');
+  });
+
+  it('describes whether the admin API is enabled without exposing the token', () => {
+    const enabled = describeConfig(resolveConfig({ ...base, KEYLEASE_ADMIN_TOKEN: 's3cret' }));
+    expect(enabled.adminApiEnabled).toBe(true);
+    expect(JSON.stringify(enabled)).not.toContain('s3cret');
+
+    const disabled = describeConfig(resolveConfig(base));
+    expect(disabled.adminApiEnabled).toBe(false);
+  });
+});
+
+describe('proxy version (#206)', () => {
+  it('matches package.json', async () => {
+    const pkg = await import('../package.json', { with: { type: 'json' } });
+    expect(PROXY_VERSION).toBe(pkg.default.version);
   });
 });

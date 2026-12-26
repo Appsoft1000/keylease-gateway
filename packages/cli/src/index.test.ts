@@ -1,6 +1,13 @@
 import { Keypair } from '@stellar/stellar-sdk';
 import { describe, expect, it } from 'vitest';
-import { CliError, parseArgv, renderHelp, run, type CliIo } from './index.js';
+import {
+  CliError,
+  parseArgv,
+  renderHelp,
+  run,
+  wrapLines,
+  type CliIo,
+} from './index.js';
 import type { AcquireArgs, LeaseSession, QuoteArgs } from './commands/lease.js';
 import { ContractCallError } from './client/soroban.js';
 
@@ -21,19 +28,15 @@ function captureIo(): { io: CliIo; out: string[]; err: string[] } {
   };
 }
 
-function memoryStore(initial: Record<string, LeaseSession[]> = {}) {
-  const sessions: Record<string, LeaseSession[]> = { ...initial };
+function memoryStore(initial: Record<string, LeaseSession> = {}) {
+  const sessions: Record<string, LeaseSession> = { ...initial };
   return {
     sessions,
     load: async () => sessions,
     save: async (session: LeaseSession) => {
-      const current = sessions[session.service] ?? [];
-      const index = current.findIndex((entry) => entry.leaseId === session.leaseId);
-      if (index === -1) current.push(session);
-      else current[index] = session;
-      sessions[session.service] = current;
+      sessions[session.service] = session;
     },
-    saveAll: async (next: Record<string, LeaseSession[]>) => {
+    saveAll: async (next: Record<string, LeaseSession>) => {
       for (const service of Object.keys(sessions)) delete sessions[service];
       Object.assign(sessions, next);
     },
@@ -268,11 +271,6 @@ describe('parseArgv', () => {
     expect((withSecret as { args: AcquireArgs }).args.secret).toBe(SECRET);
   });
 
-  it('allows acquire to prompt for an omitted secret', () => {
-    const invocation = parseArgv(['acquire', '--service', 'x', '--calls', '1', '--duration', '1']);
-    expect((invocation as { args: AcquireArgs }).args.secret).toBeUndefined();
-  });
-
   it('requires --service, --calls, --duration and --secret for acquire', () => {
     expectCliError(() => parseArgv(['acquire']), 'missing_option');
     expectCliError(
@@ -287,11 +285,15 @@ describe('parseArgv', () => {
       () => parseArgv(['acquire', '--service', 'x', '--calls', '5', '--secret', SECRET]),
       'missing_option',
     );
-    // --secret is now optional, so omitting it is valid
-    const valid = parseArgv(['acquire', '--service', 'x', '--calls', '5', '--duration', '60']);
-    expect(valid.command).toBe('acquire');
-    const args = (valid as { args: AcquireArgs }).args;
-    expect(args.secret).toBeUndefined();
+    expectCliError(() => parseArgv(['acquire', '--service', 'x', '--calls', '5', '--duration', '60']), 'missing_option');
+  });
+
+  it('rejects a --duration below the contract minimum of 60 seconds', () => {
+    const base = ['acquire', '--service', 'x', '--calls', '5', '--secret', SECRET];
+    const error = expectCliError(() => parseArgv([...base, '--duration', '59']), 'invalid_option');
+    expect(error.message).toContain('at least 60 seconds');
+    const atMinimum = parseArgv([...base, '--duration', '60']);
+    expect((atMinimum as { args: AcquireArgs }).args.duration).toBe(60);
   });
 
   it('validates numeric flags', () => {
@@ -453,7 +455,7 @@ describe('parseArgv', () => {
           '1',
           '--secret',
           SECRET,
-          '--force',
+          '--bogus',
         ]),
       'parse_error',
     );
@@ -481,6 +483,22 @@ describe('parseArgv', () => {
       command: 'env',
       args: { service: 'weather-api', file: '.env', json: false },
     });
+
+    expect(parseArgv(['env', '--unset', '--file', 'app.env'])).toEqual({
+      command: 'env',
+      args: { service: '', file: 'app.env', json: false, unset: true },
+    });
+    expect(parseArgv(['env', '--unset'], { defaultService: 'weather-api' })).toEqual({
+      command: 'env',
+      args: { service: 'weather-api', file: '.env', json: false, unset: true },
+    });
+
+    expect(parseArgv(['status', '--all', '--json'])).toEqual({
+      command: 'status',
+      args: { lease: undefined, token: undefined, checkChain: false, json: true, all: true, network: undefined, rpc: undefined, contract: undefined },
+    });
+    expectCliError(() => parseArgv(['status', '--all', '--lease', '1']), 'invalid_option');
+    expectCliError(() => parseArgv(['status', '--all', '--token', 'kls1.a.b']), 'invalid_option');
 
     expectCliError(() => parseArgv(['status']), 'missing_option');
     expect(parseArgv(['status', '--lease', 'lease-1']).command).toBe('status');
@@ -523,6 +541,256 @@ describe('parseArgv', () => {
       command: 'sessions',
       args: { prune: true, json: true },
     });
+    expect(parseArgv(['sessions', '--remove', 'lease-1,lease-2', '--remove', 'lease-2'])).toEqual({
+      command: 'sessions',
+      args: { prune: false, remove: ['lease-1', 'lease-2'], json: false },
+    });
+    expectCliError(() => parseArgv(['sessions', '--remove', 'a', '--prune']), 'invalid_option');
+    expectCliError(() => parseArgv(['sessions', '--remove', '1,,2']), 'invalid_option');
+  });
+
+  it('parses services with pagination flags and validates them', () => {
+    expect(parseArgv(['services'])).toEqual({
+      command: 'services',
+      args: { start: 0, limit: 50, json: false, network: undefined, rpc: undefined, contract: undefined },
+    });
+    expect(parseArgv(['services', 'list', '--start', '10', '--limit', '25', '--json'])).toEqual({
+      command: 'services',
+      args: {
+        start: 10,
+        limit: 25,
+        json: true,
+        network: undefined,
+        rpc: undefined,
+        contract: undefined,
+      },
+    });
+    expectCliError(() => parseArgv(['services', '--start=-1']), 'invalid_option');
+    expectCliError(() => parseArgv(['services', '--start', '1.5']), 'invalid_option');
+    expectCliError(() => parseArgv(['services', '--limit', '0']), 'invalid_option');
+    expectCliError(() => parseArgv(['services', '--limit', '51']), 'invalid_option');
+    expectCliError(() => parseArgv(['services', '--limit', 'abc']), 'invalid_option');
+    expectCliError(() => parseArgv(['services', 'prune']), 'unexpected_argument');
+  });
+
+  it('parses set-service-active with a strict boolean --active', () => {
+    expect(
+      parseArgv([
+        'set-service-active',
+        '--service',
+        'weather-api',
+        '--active',
+        'false',
+        '--secret',
+        SECRET,
+        '--fee',
+        '5000',
+        '--timeout',
+        '90',
+        '--json',
+      ]),
+    ).toEqual({
+      command: 'set-service-active',
+      args: {
+        service: 'weather-api',
+        active: false,
+        secret: SECRET,
+        fee: 5_000,
+        timeout: 90,
+        json: true,
+        network: undefined,
+        rpc: undefined,
+        contract: undefined,
+      },
+    });
+    expectCliError(
+      () =>
+        parseArgv([
+          'set-service-active',
+          '--service',
+          'weather-api',
+          '--active',
+          'yes',
+          '--secret',
+          SECRET,
+        ]),
+      'invalid_option',
+    );
+    expectCliError(
+      () => parseArgv(['set-service-active', '--service', 'weather-api', '--secret', SECRET]),
+      'missing_option',
+    );
+    expectCliError(
+      () => parseArgv(['set-service-active', '--service', 'weather-api', '--active', 'true']),
+      'missing_option',
+    );
+  });
+
+  it('parses register-service with a non-negative price', () => {
+    expect(
+      parseArgv([
+        'register-service',
+        '--service',
+        'weather-api',
+        '--price',
+        '1500',
+        '--secret',
+        SECRET,
+        '--fee',
+        '5000',
+        '--timeout',
+        '90',
+        '--poll-interval',
+        '250',
+        '--json',
+      ]),
+    ).toEqual({
+      command: 'register-service',
+      args: {
+        service: 'weather-api',
+        price: 1_500,
+        secret: SECRET,
+        fee: 5_000,
+        timeout: 90,
+        pollIntervalMs: 250,
+        json: true,
+        network: undefined,
+        rpc: undefined,
+        contract: undefined,
+      },
+    });
+    expect(
+      parseArgv([
+        'register-service',
+        '--service',
+        'weather-api',
+        '--price',
+        '0',
+        '--secret',
+        SECRET,
+      ]),
+    ).toMatchObject({ command: 'register-service', args: { price: 0 } });
+    expectCliError(
+      () =>
+        parseArgv([
+          'register-service',
+          '--service',
+          'weather-api',
+          '--price=-1',
+          '--secret',
+          SECRET,
+        ]),
+      'invalid_option',
+    );
+    expectCliError(
+      () =>
+        parseArgv([
+          'register-service',
+          '--service',
+          'weather-api',
+          '--price',
+          '1.5',
+          '--secret',
+          SECRET,
+        ]),
+      'invalid_option',
+    );
+    expectCliError(
+      () => parseArgv(['register-service', '--service', 'weather-api', '--secret', SECRET]),
+      'missing_option',
+    );
+    expectCliError(
+      () => parseArgv(['register-service', '--price', '100', '--secret', SECRET]),
+      'missing_option',
+    );
+    expectCliError(
+      () => parseArgv(['register-service', '--service', 'weather-api', '--price', '100']),
+      'missing_option',
+    );
+    expectCliError(
+      () =>
+        parseArgv([
+          'register-service',
+          '--service',
+          'bad service',
+          '--price',
+          '100',
+          '--secret',
+          SECRET,
+        ]),
+      'invalid_option',
+    );
+  });
+
+  it('parses --poll-interval on transaction commands and validates its bounds', () => {
+    const acquire = parseArgv([
+      'acquire',
+      '--service',
+      'weather-api',
+      '--calls',
+      '1',
+      '--duration',
+      '60',
+      '--secret',
+      SECRET,
+      '--poll-interval',
+      '100',
+    ]);
+    expect(acquire).toMatchObject({ command: 'acquire', args: { pollIntervalMs: 100 } });
+    expect(parseArgv(['acquire', '--service', 'weather-api', '--calls', '1', '--duration', '60', '--secret', SECRET]))
+      .not.toHaveProperty('args.pollIntervalMs');
+
+    for (const command of ['settle', 'revoke'] as const) {
+      expect(
+        parseArgv([
+          command,
+          '--lease',
+          '42',
+          '--secret',
+          SECRET,
+          '--poll-interval',
+          '60000',
+        ]),
+      ).toMatchObject({ command, args: { pollIntervalMs: 60_000 } });
+    }
+    expect(
+      parseArgv(['use-call', '--lease', '42', '--count', '1', '--secret', SECRET, '--poll-interval', '500']),
+    ).toMatchObject({ command: 'use-call', args: { pollIntervalMs: 500 } });
+    expect(
+      parseArgv(['release', '--lease', '42', '--secret', SECRET, '--poll-interval', '500']),
+    ).toMatchObject({ command: 'release', args: { pollIntervalMs: 500 } });
+    expect(
+      parseArgv([
+        'set-service-active',
+        '--service',
+        'weather-api',
+        '--active',
+        'true',
+        '--secret',
+        SECRET,
+        '--poll-interval',
+        '500',
+      ]),
+    ).toMatchObject({ command: 'set-service-active', args: { pollIntervalMs: 500 } });
+
+    for (const invalid of ['99', '60001', '0', '-1', 'soon', '1.5']) {
+      expectCliError(
+        () =>
+          parseArgv([
+            'acquire',
+            '--service',
+            'weather-api',
+            '--calls',
+            '1',
+            '--duration',
+            '60',
+            '--secret',
+            SECRET,
+            `--poll-interval=${invalid}`,
+          ]),
+        'invalid_option',
+      );
+    }
   });
 
   it('parses repeated and comma-separated lifecycle lease ids without duplicates', () => {
@@ -562,7 +830,7 @@ describe('parseArgv', () => {
       },
     });
     expectCliError(
-      () => parseArgv(['acquire', '--service', 'x', '--calls', '1', '--duration', '1', '--secret', SECRET, '--fee', '0']),
+      () => parseArgv(['acquire', '--service', 'x', '--calls', '1', '--duration', '60', '--secret', SECRET, '--fee', '0']),
       'invalid_option',
     );
     expectCliError(
@@ -618,6 +886,93 @@ describe('parseArgv', () => {
     expect(after).toEqual(before);
     expect(after.command).toBe('quote');
   });
+
+  it('parses quote --all and rejects combining --all with --service', () => {
+    expect(parseArgv(['quote', '--all', '--json'])).toMatchObject({
+      command: 'quote',
+      args: { all: true, calls: 1, json: true },
+    });
+    expect(parseArgv(['quote', '--all', '--calls', '5'])).toMatchObject({
+      command: 'quote',
+      args: { all: true, calls: 5, json: false },
+    });
+    expectCliError(
+      () => parseArgv(['quote', '--all', '--service', 'weather-api']),
+      'invalid_option',
+    );
+  });
+
+  it('parses acquire --wait-for-index and --index-timeout', () => {
+    expect(
+      parseArgv([
+        'acquire',
+        '--service',
+        'weather-api',
+        '--calls',
+        '5',
+        '--duration',
+        '60',
+        '--secret',
+        SECRET,
+        '--wait-for-index',
+        '--index-timeout',
+        '15s',
+      ]),
+    ).toMatchObject({
+      command: 'acquire',
+      args: { waitForIndex: true, indexTimeoutMs: 15_000 },
+    });
+    expect(
+      parseArgv([
+        'acquire',
+        '--service',
+        'weather-api',
+        '--calls',
+        '5',
+        '--duration',
+        '60',
+        '--secret',
+        SECRET,
+        '--wait-for-index',
+        '--index-timeout',
+        '500ms',
+      ]),
+    ).toMatchObject({
+      command: 'acquire',
+      args: { waitForIndex: true, indexTimeoutMs: 500 },
+    });
+    expectCliError(
+      () =>
+        parseArgv([
+          'acquire',
+          '--service',
+          'weather-api',
+          '--calls',
+          '5',
+          '--duration',
+          '60',
+          '--secret',
+          SECRET,
+          '--index-timeout',
+          '0',
+        ]),
+      'invalid_option',
+    );
+  });
+
+  it('parses export-sessions and import-sessions flags', () => {
+    expect(
+      parseArgv(['export-sessions', '--include-tokens', '--output', 'sessions.json']),
+    ).toEqual({
+      command: 'export-sessions',
+      args: { includeTokens: true, output: 'sessions.json', json: false },
+    });
+    expect(parseArgv(['import-sessions', '--file', 'sessions.json', '--replace', '--json'])).toEqual({
+      command: 'import-sessions',
+      args: { file: 'sessions.json', replace: true, json: true },
+    });
+    expectCliError(() => parseArgv(['import-sessions']), 'missing_option');
+  });
 });
 
 describe('renderHelp', () => {
@@ -632,8 +987,17 @@ describe('renderHelp', () => {
       'use-call',
       'whoami',
       'sessions',
+      'services',
+      'set-service-active',
+      'register-service',
       'completions',
       '--prune',
+      '--remove',
+      '--start',
+      '--limit',
+      '--active',
+      '--price',
+      '--poll-interval',
       '--check-chain',
       '--dry-run',
       '--secret',
@@ -642,6 +1006,67 @@ describe('renderHelp', () => {
     ]) {
       expect(help).toContain(needle);
     }
+  });
+
+  it('links the contract error code reference', () => {
+    expect(renderHelp()).toContain(
+      'https://github.com/KeyLease-Security/keylease-gateway/blob/main/docs/contract-errors.md',
+    );
+  });
+
+  it('keeps --version consistent with package.json', async () => {
+    const pkg = await import('../package.json', { with: { type: 'json' } });
+    const { io, out } = captureIo();
+    expect(await run(['--version'], io)).toBe(0);
+    expect(out.join('\n')).toContain(`keylease ${pkg.default.version}`);
+  });
+
+  it('wraps every help line at 80 columns without overlong lines', () => {
+    const help = renderHelp();
+    for (const line of help.split('\n')) {
+      // The contract-errors.md URL is an unbreakable reference token (like a
+      // long flag name); it is intentionally not split.
+      if (line.includes('keylease-gateway/blob/main/docs/contract-errors.md')) continue;
+      expect(line.length).toBeLessThanOrEqual(80);
+    }
+  });
+
+  it('keeps long flags whole instead of splitting them', () => {
+    const help = renderHelp();
+    expect(help).toContain('-h, --help');
+    expect(help).toContain('--check-chain');
+    expect(help).toContain('--service <id>');
+  });
+});
+
+describe('wrapLines', () => {
+  it('wraps text at the default width of 80 columns', () => {
+    const text = 'a'.repeat(50) + ' ' + 'b'.repeat(50);
+    const lines = wrapLines(text);
+    expect(lines).toHaveLength(2);
+    expect(lines[0].length).toBe(50);
+    expect(lines[1].length).toBe(50);
+  });
+
+  it('accepts a configurable width', () => {
+    const text = 'one two three four five';
+    expect(wrapLines(text, 10)).toEqual(['one two', 'three four', 'five']);
+    expect(wrapLines(text, 4)).toEqual(['one', 'two', 'three', 'four', 'five']);
+  });
+
+  it('treats tabs as word separators', () => {
+    expect(wrapLines('one\ttwo\tthree', 10)).toEqual(['one two', 'three']);
+  });
+
+  it('never splits a single long token, even when it exceeds the width', () => {
+    const longFlag = '--' + 'a'.repeat(100);
+    const lines = wrapLines(longFlag + ' some description', 80);
+    expect(lines[0]).toBe(longFlag);
+    expect(lines).toContain('some description');
+  });
+
+  it('returns an empty array for empty input', () => {
+    expect(wrapLines('')).toEqual([]);
   });
 });
 
@@ -677,7 +1102,7 @@ describe('run', () => {
     expect(response).toEqual({
       error: {
         code: 'missing_option',
-        message:         expect.stringContaining('--calls'),
+        message: expect.stringContaining('--calls'),
         hint: expect.stringContaining('keylease help'),
       },
     });
@@ -726,7 +1151,7 @@ describe('run', () => {
   it('preserves exit code 1 for command failures', async () => {
     const { io, err } = captureIo();
     const code = await run(
-      ['acquire', '--service', 'x', '--calls', '1', '--duration', '1', '--secret', SECRET, '--json'],
+      ['acquire', '--service', 'x', '--calls', '1', '--duration', '60', '--secret', SECRET, '--json'],
       io,
       {
         acquire: {
@@ -770,6 +1195,7 @@ describe('run', () => {
           store,
           createClient: () => ({
             quote: async () => 5_000,
+
             createLease: async (params) => {
               seen.push(params);
               return { leaseId: 'lease-abc', txHash: 'deadbeef' };
@@ -794,7 +1220,7 @@ describe('run', () => {
     expect(code).toBe(0);
     expect(err).toEqual([]);
     expect(store.sessions['weather-api']).toBeDefined();
-    const session = store.sessions['weather-api']?.[0] as LeaseSession;
+    const session = store.sessions['weather-api'] as LeaseSession;
     expect(session.leaseId).toBe('lease-abc');
     expect(session.token.startsWith('kls1.')).toBe(true);
     expect(out.join('\n')).toContain('Authorization: Bearer kls1.');
@@ -804,12 +1230,13 @@ describe('run', () => {
   it('returns exit code 1 when a command fails', async () => {
     const { io, err } = captureIo();
     const code = await run(
-      ['acquire', '--service', 'x', '--calls', '1', '--duration', '1', '--secret', SECRET],
+      ['acquire', '--service', 'x', '--calls', '1', '--duration', '60', '--secret', SECRET],
       io,
       {
         acquire: {
           createClient: () => ({
             quote: async () => 1_000,
+
             createLease: async () => {
               throw new Error('rpc exploded');
             },
@@ -876,20 +1303,9 @@ describe('run', () => {
           now: () => NOW_MS,
           store,
           createClient: () => ({
-            quote: async () => 2_000,
-            createLease: async () => ({ leaseId: 'lease-quiet', txHash: null }),
-            getLeaseState: async () => ({
-              leaseId: 'lease-quiet',
-              service: 'quiet-api',
-              provider: 'GPROVIDER',
-              consumer: Keypair.fromSecret(SECRET).publicKey(),
-              callsLimit: 2,
-              callsUsed: 0,
-              expiresAt: NOW + 60,
-              active: true,
-              settled: false,
-              pricePaid: 2_000,
-            }),
+            quote: async () => 2000,
+          getLeaseState: async () => ({ leaseId: 'lease-quiet', service: 'quiet-api', consumer: Keypair.fromSecret(SECRET).publicKey(), provider: 'GPROVIDER', callsLimit: 2, callsUsed: 0, pricePaid: 2000, expiresAt: 1700000600, active: true, settled: false }),
+          createLease: async () => ({ leaseId: 'lease-quiet', txHash: null }),
           }),
         },
       },
@@ -898,7 +1314,7 @@ describe('run', () => {
     expect(code).toBe(0);
     expect(out).toEqual([]);
     expect(err).toEqual([]);
-    expect(store.sessions['quiet-api']?.[0]?.leaseId).toBe('lease-quiet');
+    expect(store.sessions['quiet-api']?.leaseId).toBe('lease-quiet');
   });
 
   it('keeps stderr and exit codes with --quiet', async () => {
@@ -915,12 +1331,12 @@ describe('run', () => {
     const failing = captureIo();
     expect(
       await run(
-        ['--quiet', 'acquire', '--service', 'x', '--calls', '1', '--duration', '1', '--secret', SECRET],
+        ['--quiet', 'acquire', '--service', 'x', '--calls', '1', '--duration', '60', '--secret', SECRET],
         failing.io,
         {
           acquire: {
             createClient: () => ({
-              quote: async () => 1_000,
+              quote: async () => 1000,
               createLease: async () => {
                 throw new Error('rpc exploded');
               },
@@ -943,7 +1359,7 @@ describe('run', () => {
   it('dispatches sessions to the command with injected dependencies', async () => {
     const now = Math.floor(NOW_MS / 1000);
     const store = memoryStore({
-      'weather-api': [{
+      'weather-api': {
         service: 'weather-api',
         leaseId: 'lease-abc',
         consumer: 'GCONSUMER',
@@ -953,7 +1369,7 @@ describe('run', () => {
         expiresAt: now + 60,
         txHash: null,
         network: 'testnet',
-      }],
+      },
     });
     const { io, out } = captureIo();
 
@@ -962,14 +1378,18 @@ describe('run', () => {
         sessions: { store, now: () => NOW_MS },
       }),
     ).toBe(0);
-    expect(JSON.parse(out.join('\n'))).toEqual([
-      {
-        service: 'weather-api',
-        lease_id: 'lease-abc',
-        expires_at: now + 60,
-        status: 'active',
-      },
-    ]);
+    expect(JSON.parse(out.join('\n'))).toEqual({
+      schemaVersion: 1,
+      sessions: [
+        {
+          service: 'weather-api',
+          lease_id: 'lease-abc',
+          calls_limit: 5,
+          expires_at: now + 60,
+          status: 'active',
+        },
+      ],
+    });
   });
 
   it('parses and dispatches release command', async () => {
@@ -1016,5 +1436,206 @@ describe('run', () => {
       refunded: 5000,
       txHash: '0x123',
     });
+  });
+});
+
+describe('--verbose', () => {
+  const LEASE_STATE = {
+    leaseId: '7',
+    service: 'weather-api',
+    provider: Keypair.random().publicKey(),
+    consumer: Keypair.fromSecret(SECRET).publicKey(),
+    callsLimit: 10,
+    callsUsed: 2,
+    expiresAt: NOW + 600,
+    active: true,
+    settled: false,
+    pricePaid: 10_000,
+  };
+  const statusDeps = {
+    environment: {},
+    config: {},
+    status: { createClient: () => ({ getLeaseState: async () => LEASE_STATE }) },
+  };
+
+  it('writes debug lines to stderr only when the flag is set', async () => {
+    const quiet = captureIo();
+    expect(await run(['status', '--lease', '7', '--json'], quiet.io, statusDeps)).toBe(0);
+    expect(quiet.err).toEqual([]);
+
+    const loud = captureIo();
+    expect(await run(['status', '--lease', '7', '--json', '--verbose'], loud.io, statusDeps)).toBe(0);
+    expect(loud.err.length).toBeGreaterThan(0);
+    expect(loud.err.every((line) => line.startsWith('debug: '))).toBe(true);
+    expect(loud.err).toContain('debug: command=status');
+    expect(loud.err.some((line) => /^debug: config: network=testnet /.test(line))).toBe(true);
+    expect(loud.err.some((line) => /^debug: status finished in \d+ms$/.test(line))).toBe(true);
+
+    // stdout is identical with and without --verbose, and stays parseable JSON.
+    expect(loud.out).toEqual(quiet.out);
+    expect(() => JSON.parse(loud.out.join('\n'))).not.toThrow();
+  });
+
+  it('is accepted before the command name', async () => {
+    const { io, err } = captureIo();
+    expect(await run(['--verbose', 'status', '--lease', '7', '--json'], io, statusDeps)).toBe(0);
+    expect(err).toContain('debug: command=status');
+  });
+
+  it('hands the logger to commands and never logs the secret', async () => {
+    const { io, err } = captureIo();
+    const lines: string[] = [];
+    let received: unknown;
+    const code = await run(
+      ['settle', '--lease', '7', '--secret', SECRET, '--json', '--verbose', '--rpc', 'https://rpc.example.com/v1/api-key'],
+      io,
+      {
+        environment: {},
+        config: {},
+        logger: { debug: (message: string) => lines.push(message) },
+        settle: {
+          createClient: (args) => {
+            received = args;
+            return { settle: async () => ({ ...LEASE_STATE, active: false, settled: true }) };
+          },
+        },
+      },
+    );
+
+    expect(code).toBe(0);
+    expect(received).toBeDefined();
+    expect(lines).toContain('command=settle');
+    expect(lines.some((line) => line.includes('rpc=https://rpc.example.com '))).toBe(true);
+    const logged = [...lines, ...err].join('\n');
+    expect(logged).not.toContain(SECRET);
+    expect(logged).not.toContain('api-key');
+  });
+
+  it('dispatches export-sessions and import-sessions end-to-end', async () => {
+    const sourceStore = {
+      load: async () => ({
+        'weather-api': [
+          {
+            service: 'weather-api',
+            leaseId: 'lease-export-1',
+            consumer: Keypair.fromSecret(SECRET).publicKey(),
+            token: 'kls1.secret.token',
+            callsLimit: 10,
+            issuedAt: NOW - 10,
+            expiresAt: NOW + 300,
+            txHash: null,
+            network: 'testnet',
+          },
+        ],
+      }),
+      save: async () => {},
+      saveAll: async () => {},
+    };
+    const exportedIo = captureIo();
+    expect(
+      await run(['export-sessions'], exportedIo.io, {
+        'export-sessions': { store: sourceStore, now: () => NOW_MS },
+      }),
+    ).toBe(0);
+    const envelopeJson = exportedIo.out.join('\n');
+    expect(envelopeJson).not.toContain('kls1.secret.token');
+
+    const saved: Record<string, LeaseSession[]> = {};
+    const destStore = {
+      load: async () => saved,
+      save: async () => {},
+      saveAll: async (next: Record<string, LeaseSession[]>) => {
+        Object.assign(saved, next);
+      },
+    };
+    const importedIo = captureIo();
+    expect(
+      await run(['import-sessions', '--file', 'in-memory.json', '--json'], importedIo.io, {
+        'import-sessions': {
+          store: destStore,
+          now: () => NOW_MS,
+          readFile: async () => envelopeJson,
+        },
+      }),
+    ).toBe(0);
+    expect(JSON.parse(importedIo.out.join('\n'))).toEqual({
+      imported: 1,
+      replaced: 0,
+      skippedExpired: 0,
+      total: 1,
+    });
+    expect(saved['weather-api']?.[0]?.leaseId).toBe('lease-export-1');
+  });
+});
+
+
+describe('CLI enhancements', () => {
+  it('parses env --export for writing and unsetting', () => {
+    expect(parseArgv(['env', '--service', 'weather-api', '--export'])).toEqual({
+      command: 'env',
+      args: { service: 'weather-api', file: '.env', json: false, export: true },
+    });
+    expect(parseArgv(['env', '--unset', '--export', '--file', 'app.env'])).toEqual({
+      command: 'env',
+      args: { service: '', file: 'app.env', json: false, unset: true, export: true },
+    });
+    expect(parseArgv(['env', '--service', 'weather-api'])).toEqual({
+      command: 'env',
+      args: { service: 'weather-api', file: '.env', json: false },
+    });
+  });
+
+  it('parses --yes for settle and revoke', () => {
+    expect(parseArgv(['settle', '--lease', '42', '--secret', SECRET, '--yes'])).toMatchObject({
+      command: 'settle',
+      args: { lease: ['42'], secret: SECRET, json: false, yes: true },
+    });
+    expect(parseArgv(['revoke', '--lease', '42', '--secret', SECRET, '--yes'])).toMatchObject({
+      command: 'revoke',
+      args: { lease: ['42'], secret: SECRET, json: false, yes: true },
+    });
+    const withoutYes = parseArgv(['settle', '--lease', '42', '--secret', SECRET]);
+    expect(withoutYes.command).toBe('settle');
+    expect(withoutYes).not.toHaveProperty('args.yes');
+  });
+
+  it('parses config show and config init', () => {
+    expect(parseArgv(['config', 'show'])).toEqual({
+      command: 'config',
+      args: {
+        action: 'show',
+        network: undefined,
+        rpc: undefined,
+        contract: undefined,
+        service: undefined,
+        json: false,
+        force: false,
+      },
+    });
+    expect(parseArgv(['config', 'show', '--json', '--network', 'local'])).toMatchObject({
+      command: 'config',
+      args: { action: 'show', json: true, network: 'local', force: false },
+    });
+    expect(
+      parseArgv(['config', 'init', '--force', '--service', 'weather-api', '--network', 'mainnet']),
+    ).toMatchObject({
+      command: 'config',
+      args: { action: 'init', force: true, service: 'weather-api', network: 'mainnet' },
+    });
+  });
+
+  it('rejects incomplete or conflicting config invocations', () => {
+    expectCliError(() => parseArgv(['config']), 'missing_option');
+    expectCliError(() => parseArgv(['config', 'show', '--force']), 'invalid_option');
+    expectCliError(() => parseArgv(['config', 'init', '--json']), 'invalid_option');
+    expectCliError(() => parseArgv(['config', 'show', 'extra']), 'unexpected_argument');
+    expectCliError(() => parseArgv(['config', 'nope']), 'unknown_command');
+  });
+
+  it('documents the new options and config command in help', () => {
+    const help = renderHelp();
+    for (const needle of ['config  show', 'config  init', '--export', '--yes', '--force']) {
+      expect(help).toContain(needle);
+    }
   });
 });

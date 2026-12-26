@@ -8,3 +8,7 @@ https://img.shields.io/.*
 
 # Placeholder links in documentation templates
 https://github.com/KeyLease-Security/keylease-gateway/pull/.*
+
+# Intentional placeholders and localhost examples in README.md
+docs/media/(demo\.mp4|quickstart\.gif)
+http://localhost:8080/v1/weather

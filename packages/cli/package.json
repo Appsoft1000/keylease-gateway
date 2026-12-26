@@ -2,6 +2,7 @@
   "name": "@keylease/cli",
   "version": "0.1.0",
   "description": "KeyLease developer CLI: acquire on-chain Soroban API leases and mint session bearer tokens.",
+  "private": false,
   "license": "MIT",
   "type": "module",
   "bin": {
@@ -38,7 +39,7 @@
     "@stellar/stellar-sdk": "^17.5.0"
   },
   "devDependencies": {
-    "@types/node": "^24.0.0",
+    "@types/node": "^26.6.12",
     "typescript": "^6.0.3",
     "vitest": "^3.0.0"
   }

@@ -9,4 +9,8 @@ ignore = [
     # RUSTSEC-2024-0436: paste is unmaintained.
     # Transitive macro dependency via soroban-env-host 29.0.1 (ark-ff, wasmi_core).
     "RUSTSEC-2024-0436",
+
+    # RUSTSEC-2026-0620: only affects curve25519-dalek's AVX-512 backend, which
+    # requires nightly; this contract is built with stable Rust for wasm32v1-none.
+    "RUSTSEC-2026-0620",
 ]

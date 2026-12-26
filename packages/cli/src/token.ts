@@ -271,7 +271,10 @@ export function verifySessionToken(
   }
   const skew = options.maxClockSkewSeconds ?? DEFAULT_CLOCK_SKEW_SECONDS;
   if (payload.iat > now + skew) {
-    throw new TokenVerificationError('token_not_yet_valid', 'session token is not valid yet');
+    throw new TokenVerificationError(
+      'token_not_yet_valid',
+      'session token issued-at is in the future beyond allowed clock skew',
+    );
   }
 
   return payload;

@@ -4,18 +4,21 @@ import { join } from 'node:path';
 import { Keypair } from '@stellar/stellar-sdk';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  resolveConsumerSecret,
+  quoteCommand,
   acquireCommand,
+  ENV_BACKUP_SUFFIX,
+  ENV_MANAGED_KEYS,
   envCommand,
   envEntriesFor,
   fileSessionStore,
   formatTokenAmount,
   mergeEnv,
   parseConsumerSecret,
-  quoteCommand,
   selectLease,
   quoteEnvValue,
-  resolveConsumerSecret,
   SessionStoreError,
+  unsetEnv,
   type LeaseSession,
 } from './lease.js';
 import { ContractCallError } from '../client/soroban.js';
@@ -209,6 +212,7 @@ describe('acquireCommand', () => {
         store,
         createClient: () => ({
           quote: async () => 7_000,
+
           createLease: async (params) => {
             calls.push({
               service: params.service,
@@ -285,20 +289,9 @@ describe('acquireCommand', () => {
         now: () => NOW_MS,
         store,
         createClient: () => ({
-          quote: async () => 10_000,
+          quote: async () => 10000,
+          getLeaseState: async () => ({ leaseId: 'lease-new', service: 'weather-api', consumer: consumer.publicKey(), provider: 'GPROVIDER', callsLimit: 10, callsUsed: 0, pricePaid: 10000, expiresAt: 1700000600, active: true, settled: false }),
           createLease: async () => ({ leaseId: 'lease-new', txHash: null }),
-          getLeaseState: async () => ({
-            leaseId: 'lease-new',
-            service: 'weather-api',
-            provider: 'GPROVIDER',
-            consumer: consumer.publicKey(),
-            callsLimit: 10,
-            callsUsed: 0,
-            expiresAt: NOW + 600,
-            active: true,
-            settled: false,
-            pricePaid: 10_000,
-          }),
         }),
       },
     );
@@ -341,20 +334,9 @@ describe('acquireCommand', () => {
         now: () => NOW_MS,
         store,
         createClient: () => ({
-          quote: async () => 15_000,
+          quote: async () => 15000,
+          getLeaseState: async () => ({ leaseId: 'lease-1', service: 'weather-api', consumer: consumer.publicKey(), provider: 'GPROVIDER', callsLimit: 15, callsUsed: 0, pricePaid: 15000, expiresAt: 1700000600, active: true, settled: false }),
           createLease: async () => ({ leaseId: 'lease-1', txHash: 'new-hash' }),
-          getLeaseState: async () => ({
-            leaseId: 'lease-1',
-            service: 'weather-api',
-            provider: 'GPROVIDER',
-            consumer: consumer.publicKey(),
-            callsLimit: 15,
-            callsUsed: 0,
-            expiresAt: NOW + 600,
-            active: true,
-            settled: false,
-            pricePaid: 15_000,
-          }),
         }),
       },
     );
@@ -384,6 +366,7 @@ describe('acquireCommand', () => {
         store: memoryStore(),
         createClient: () => ({
           quote: async () => 2_000,
+
           createLease: async () => ({ leaseId: 'lease-json', txHash: 'beef' }),
           getLeaseState: async () => ({
             leaseId: 'lease-json',
@@ -494,7 +477,7 @@ describe('acquireCommand', () => {
         createClient: () => ({
           quote: async (service, calls) => {
             quoted.push({ service, calls });
-            return 40;
+            return 42;
           },
           createLease: async () => {
             throw new Error('createLease must not run on a dry run');
@@ -510,7 +493,7 @@ describe('acquireCommand', () => {
     expect(text).toContain('Dry run');
     expect(text).toContain('calls      : 5');
     expect(text).toContain('duration   : 300s');
-    expect(text).toContain('price      : 40');
+    expect(text).toContain('price      : 42');
     expect(text).toContain(new Date((NOW + 300) * 1000).toISOString());
   });
 
@@ -530,7 +513,7 @@ describe('acquireCommand', () => {
         now: () => NOW_MS,
         store: memoryStore(),
         createClient: () => ({
-          quote: async () => 14,
+          quote: async () => 7,
           createLease: async () => {
             throw new Error('createLease must not run on a dry run');
           },
@@ -544,7 +527,7 @@ describe('acquireCommand', () => {
       service: 'weather-api',
       calls: 2,
       duration: 60,
-      price: 14,
+      price: 7,
       expires_at: NOW + 60,
       consumer: consumer.publicKey(),
     });
@@ -968,21 +951,29 @@ describe('envCommand', () => {
   it('tightens an existing 0644 .env to 0600 on write', async () => {
     const target = join(dir, '.env');
     const { io } = captureIo();
-    const store = memoryStore({ 'weather-api': [session()] });
+    const store = memoryStore({ 'weather-api': session() });
     await writeFile(target, 'EXISTING=value\n', { mode: 0o644 });
     const { chmod } = await import('node:fs/promises');
     await chmod(target, 0o644);
 
     expect(await envCommand({ service: 'weather-api', file: target, json: false }, io, { store, now: () => NOW_MS })).toBe(0);
+    expect(
+      await envCommand({ service: 'weather-api', file: target, json: false }, io, {
+        store,
+        now: () => NOW_MS,
+      }),
+    ).toBe(0);
 
-    const mode = (await stat(target)).mode & 0o777;
-    expect(mode).toBe(0o600);
+    if (process.platform !== 'win32') {
+      const mode = (await stat(target)).mode & 0o777;
+      expect(mode).toBe(0o600);
+    }
   });
 
   it('does not fail the command when chmod is unsupported', async () => {
     const target = join(dir, '.env');
     const { io } = captureIo();
-    const store = memoryStore({ 'weather-api': [session()] });
+    const store = memoryStore({ 'weather-api': session() });
 
     const code = await envCommand(
       { service: 'weather-api', file: target, json: false },
@@ -990,7 +981,7 @@ describe('envCommand', () => {
       {
         store,
         now: () => NOW_MS,
-        chmod: async () => {
+      chmod: async () => {
           throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
         },
       },
@@ -1036,6 +1027,133 @@ describe('envCommand', () => {
     expect(code).toBe(1);
     expect(err.join('\n')).toContain('no valid lease found');
     expect(err.join('\n')).toContain('requested lease lease-nonexistent not found');
+  });
+
+  describe('--unset', () => {
+    it('removes KeyLease keys and keeps comments, blanks and other variables', async () => {
+      const target = join(dir, 'custom.env');
+      await writeFile(
+        target,
+        [
+          '# app config',
+          'DATABASE_URL=postgres://localhost/db',
+          '',
+          'KEYLEASE_SERVICE=weather-api',
+          'export KEYLEASE_LEASE_ID=lease-xyz',
+          'KEYLEASE_SESSION_TOKEN=kls1.abc.def',
+          'KEYLEASE_NETWORK=testnet',
+          '# trailing comment',
+          '',
+        ].join('\n'),
+      );
+      const { io, out } = captureIo();
+
+      const code = await envCommand(
+        { service: '', file: target, json: false, unset: true },
+        io,
+        // The session store must not be consulted when unsetting.
+        { store: { load: async () => { throw new Error('store read'); }, save: async () => {} } as never },
+      );
+
+      expect(code).toBe(0);
+      expect(await readFile(target, 'utf8')).toBe(
+        [
+          '# app config',
+          'DATABASE_URL=postgres://localhost/db',
+          '',
+          'KEYLEASE_NETWORK=testnet',
+          '# trailing comment',
+          '',
+        ].join('\n'),
+      );
+      expect(out.join('\n')).toContain(`Removed 3 keys from ${target}`);
+    });
+
+    it('leaves an empty file untouched', async () => {
+      const target = join(dir, '.env');
+      await writeFile(target, '');
+      const { io, out } = captureIo();
+
+      const code = await envCommand({ service: '', file: target, json: false, unset: true }, io);
+
+      expect(code).toBe(0);
+      expect(await readFile(target, 'utf8')).toBe('');
+      expect(out.join('\n')).toContain('No KeyLease keys found');
+    });
+
+    it('succeeds without creating a missing file', async () => {
+      const target = join(dir, 'missing.env');
+      const { io, out } = captureIo();
+
+      const code = await envCommand({ service: '', file: target, json: true, unset: true }, io);
+
+      expect(code).toBe(0);
+      expect(JSON.parse(out.join('\n'))).toEqual({ file: target, removed: [] });
+      await expect(readFile(target, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+    });
+
+    it('reports the removed keys as JSON', async () => {
+      const target = join(dir, '.env');
+      await writeFile(target, 'KEYLEASE_EXPIRES_AT=200\nKEYLEASE_EXPIRES_AT=300\nKEEP=1\n');
+      const { io, out } = captureIo();
+
+      const code = await envCommand({ service: '', file: target, json: true, unset: true }, io);
+
+      expect(code).toBe(0);
+      expect(JSON.parse(out.join('\n'))).toEqual({
+        file: target,
+        removed: ['KEYLEASE_EXPIRES_AT'],
+        backup: `${target}${ENV_BACKUP_SUFFIX}`,
+      });
+      expect(await readFile(target, 'utf8')).toBe('KEEP=1\n');
+      expect(await readFile(`${target}${ENV_BACKUP_SUFFIX}`, 'utf8')).toBe(
+        'KEYLEASE_EXPIRES_AT=200\nKEYLEASE_EXPIRES_AT=300\nKEEP=1\n',
+      );
+    });
+  });
+});
+
+describe('unsetEnv', () => {
+  it('manages exactly the keys that envEntriesFor writes', () => {
+    const session: LeaseSession = {
+      service: 's',
+      leaseId: 'l',
+      consumer: 'c',
+      token: 't',
+      callsLimit: 1,
+      issuedAt: 1,
+      expiresAt: 2,
+      txHash: null,
+      network: 'testnet',
+    };
+    expect([...ENV_MANAGED_KEYS].sort()).toEqual(Object.keys(envEntriesFor(session)).sort());
+  });
+
+  it('removes every managed key whatever the export prefix or spacing', () => {
+    const input = [
+      'KEYLEASE_SERVICE=a',
+      'export KEYLEASE_LEASE_ID=b',
+      '  export   KEYLEASE_CONSUMER = c',
+      'KEYLEASE_SESSION_TOKEN="kls1.x"',
+      'KEYLEASE_CALLS_LIMIT=1',
+      'KEYLEASE_ISSUED_AT=2',
+      'KEYLEASE_EXPIRES_AT=3',
+    ].join('\n');
+    const { text, removed } = unsetEnv(input);
+    expect(text).toBe('');
+    expect(removed).toEqual([...ENV_MANAGED_KEYS]);
+  });
+
+  it('keeps lookalike keys, commented-out keys and CRLF line endings', () => {
+    const input = 'KEYLEASE_SERVICE_URL=x\r\n# KEYLEASE_SERVICE=y\r\nKEYLEASE_SERVICE=z\r\nOTHER=1\r\n';
+    expect(unsetEnv(input)).toEqual({
+      text: 'KEYLEASE_SERVICE_URL=x\r\n# KEYLEASE_SERVICE=y\r\nOTHER=1\r\n',
+      removed: ['KEYLEASE_SERVICE'],
+    });
+  });
+
+  it('returns empty input unchanged', () => {
+    expect(unsetEnv('')).toEqual({ text: '', removed: [] });
   });
 });
 
@@ -1091,9 +1209,15 @@ describe('fileSessionStore', () => {
       }),
     );
 
+    await expect(fileSessionStore(dir).load()).resolves.toMatchObject({
+      'weather-api': [{ leaseId: 'lease-old' }],
+    });
     const reloaded = await fileSessionStore(dir).load();
     expect(reloaded['weather-api']).toHaveLength(1);
     expect(reloaded['weather-api']?.[0]?.leaseId).toBe('lease-old');
+    const legacy = await fileSessionStore(dir).load();
+    expect(legacy['weather-api']).toHaveLength(1);
+    expect(legacy['weather-api']?.[0]?.leaseId).toBe('lease-old');
   });
 
   it('migrates v1 format (single session) to v2 format (array)', async () => {
@@ -1397,5 +1521,687 @@ describe('quoteCommand', () => {
         }),
       }),
     ).rejects.toMatchObject({ name: 'ContractCallError', method: 'quote', code: 3 });
+  });
+
+  it('pages through list_services, marks inactive services, continues on errors and supports JSON', async () => {
+    const pages: Array<{ start: number; limit: number }> = [];
+    const { io, out, err } = captureIo();
+
+    const code = await quoteCommand(
+      { all: true, calls: 2, json: false },
+      io,
+      {
+        pageSize: 2,
+        createClient: () => ({
+          listServices: async (start, limit) => {
+            pages.push({ start, limit });
+            if (start === 0) return ['alpha', 'beta'];
+            if (start === 2) return ['gamma', 'delta'];
+            return [];
+          },
+          getService: async (service) => ({
+            service,
+            provider: 'GP',
+            pricePerCall: 1_000_000,
+            active: service !== 'beta',
+          }),
+          quote: async (service) => {
+            if (service === 'gamma') {
+              throw new Error('service temporarily unavailable');
+            }
+            return service === 'alpha' ? 2_000_000 : 4_000_000;
+          },
+        }),
+      },
+    );
+
+    expect(code).toBe(1);
+    expect(pages).toEqual([
+      { start: 0, limit: 2 },
+      { start: 2, limit: 2 },
+      { start: 4, limit: 2 },
+    ]);
+    const text = out.join('\n');
+    expect(text).toContain('alpha: 2000000 (0.2 XLM)');
+    expect(text).toContain('beta: inactive (skipped)');
+    expect(text).toContain('delta: 4000000 (0.4 XLM)');
+    expect(err.join('\n')).toContain('gamma: service temporarily unavailable');
+
+    const jsonIo = captureIo();
+    expect(
+      await quoteCommand({ all: true, calls: 1, json: true }, jsonIo.io, {
+        pageSize: 2,
+        createClient: () => ({
+          listServices: async (start) => (start === 0 ? ['alpha', 'beta'] : []),
+          getService: async (service) => ({
+            service,
+            provider: 'GP',
+            pricePerCall: 1_000_000,
+            active: service !== 'beta',
+          }),
+          quote: async () => 1_000_000,
+        }),
+      }),
+    ).toBe(0);
+    expect(JSON.parse(jsonIo.out.join('\n'))).toEqual({
+      calls: 1,
+      asset: 'XLM',
+      services: [
+        { service: 'alpha', calls: 1, active: true, status: 'active', price: 1_000_000, amount: '0.1 XLM' },
+        { service: 'beta', calls: 1, active: false, status: 'inactive' },
+      ],
+      errors: [],
+    });
+  });
+
+  it('handles an empty service registry cleanly for quote --all', async () => {
+    const human = captureIo();
+    expect(
+      await quoteCommand({ all: true, calls: 1, json: false }, human.io, {
+        createClient: () => ({
+          listServices: async () => [],
+          quote: async () => 0,
+        }),
+      }),
+    ).toBe(0);
+    expect(human.out.join('\n')).toContain('No registered services found.');
+
+    const json = captureIo();
+    expect(
+      await quoteCommand({ all: true, calls: 3, json: true }, json.io, {
+        createClient: () => ({
+          listServices: async () => [],
+          quote: async () => 0,
+        }),
+      }),
+    ).toBe(0);
+    expect(JSON.parse(json.out.join('\n'))).toEqual({
+      calls: 3,
+      asset: 'XLM',
+      services: [],
+      errors: [],
+    });
+  });
+});
+
+describe('acquireCommand --wait-for-index', () => {
+  it('returns immediately without sleeping when the new lease is already visible', async () => {
+    const store = memoryStore();
+    const { io, out, err } = captureIo();
+    const sleepCalls: number[] = [];
+
+    const code = await acquireCommand(
+      {
+        service: 'weather-api',
+        calls: 2,
+        duration: 60,
+        secret: consumer.secret(),
+        dryRun: false,
+        waitForIndex: true,
+        indexTimeoutMs: 5_000,
+        json: true,
+      },
+      io,
+      {
+        store,
+        now: () => NOW_MS,
+        sleep: async (ms) => {
+          sleepCalls.push(ms);
+        },
+        createClient: () => ({
+          quote: async () => 2_000,
+          createLease: async () => ({ leaseId: '101', txHash: 'hash-101' }),
+          getLeaseState: async () => ({
+            leaseId: '101',
+            service: 'weather-api',
+            provider: 'GP',
+            consumer: consumer.publicKey(),
+            callsLimit: 2,
+            callsUsed: 0,
+            expiresAt: NOW + 60,
+            active: true,
+            settled: false,
+            pricePaid: 2_000,
+          }),
+          getConsumerLeases: async () => ['99', '101'],
+        }),
+      },
+    );
+
+    expect(code).toBe(0);
+    expect(err).toEqual([]);
+    expect(sleepCalls).toEqual([]);
+    expect(JSON.parse(out.join('\n'))).toMatchObject({
+      lease_id: '101',
+      indexed: true,
+    });
+  });
+
+  it('polls with backoff until delayed visibility succeeds', async () => {
+    const store = memoryStore();
+    const { io, out, err } = captureIo();
+    let poll = 0;
+    let fakeNow = NOW_MS;
+    const sleepCalls: number[] = [];
+
+    const code = await acquireCommand(
+      {
+        service: 'weather-api',
+        calls: 2,
+        duration: 60,
+        secret: consumer.secret(),
+        dryRun: false,
+        waitForIndex: true,
+        indexTimeoutMs: 5_000,
+        json: false,
+      },
+      io,
+      {
+        store,
+        now: () => fakeNow,
+        sleep: async (ms) => {
+          sleepCalls.push(ms);
+          fakeNow += ms;
+        },
+        createClient: () => ({
+          quote: async () => 2_000,
+          createLease: async () => ({ leaseId: '202', txHash: 'hash-202' }),
+          getConsumerLeases: async () => {
+            poll += 1;
+            return poll >= 3 ? ['202'] : [];
+          },
+        }),
+      },
+    );
+
+    expect(code).toBe(0);
+    expect(err).toEqual([]);
+    expect(poll).toBe(3);
+    expect(sleepCalls).toEqual([250, 500]);
+    expect(out.join('\n')).toContain('indexed    : yes');
+  });
+
+  it('returns the lease id with non-zero exit code and clear message on timeout', async () => {
+    const store = memoryStore();
+    const { io, out, err } = captureIo();
+    let fakeNow = NOW_MS;
+    const sleepCalls: number[] = [];
+
+    const code = await acquireCommand(
+      {
+        service: 'weather-api',
+        calls: 2,
+        duration: 60,
+        secret: consumer.secret(),
+        dryRun: false,
+        waitForIndex: true,
+        indexTimeoutMs: 600,
+        json: true,
+      },
+      io,
+      {
+        store,
+        now: () => fakeNow,
+        sleep: async (ms) => {
+          sleepCalls.push(ms);
+          fakeNow += ms;
+        },
+        createClient: () => ({
+          quote: async () => 2_000,
+          createLease: async () => ({ leaseId: '303', txHash: 'hash-303' }),
+          getConsumerLeases: async () => [],
+        }),
+      },
+    );
+
+    expect(code).toBe(1);
+    expect(sleepCalls).toEqual([250, 350]);
+    expect(JSON.parse(out.join('\n'))).toMatchObject({
+      lease_id: '303',
+      indexed: false,
+    });
+    expect(err.join('\n')).toContain('timed out waiting for lease 303');
+  });
+});
+
+describe('env file targeting and idempotent writes', () => {
+  let dir: string;
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'keylease-env-file-'));
+  });
+
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  function storeFor(leaseSession: LeaseSession) {
+    return memoryStore({ [leaseSession.service]: [leaseSession] });
+  }
+
+  it('creates missing parent directories for a custom --file path', async () => {
+    const target = join(dir, 'apps', 'web', '.env.local');
+    const { io } = captureIo();
+    const leaseSession = session();
+    const code = await envCommand(
+      { service: leaseSession.service, file: target, json: false },
+      io,
+      { store: storeFor(leaseSession), now: () => NOW_MS },
+    );
+
+    expect(code).toBe(0);
+    const written = await readFile(target, 'utf8');
+    expect(written).toContain('KEYLEASE_LEASE_ID=42');
+  });
+
+  it('rejects a directory as the target env path', async () => {
+    const target = join(dir, 'not-a-file');
+    await mkdir(target);
+    const leaseSession = session();
+    const { io } = captureIo();
+
+    await expect(
+      envCommand(
+        { service: leaseSession.service, file: target, json: false },
+        io,
+        { store: storeFor(leaseSession), now: () => NOW_MS },
+      ),
+    ).rejects.toThrow(/is a directory/);
+  });
+
+  it('skips writing and prints unchanged when content already matches', async () => {
+    const target = join(dir, '.env');
+    const leaseSession = session();
+    const entries = envEntriesFor(leaseSession);
+    const existing = mergeEnv('EXISTING=value\n', entries);
+    await writeFile(target, existing, { mode: 0o600 });
+    const before = (await stat(target)).mtimeMs;
+    const write = vi.fn(async (path: string, contents: string) => {
+      await writeFile(path, contents);
+    });
+    const chmod = vi.fn(async () => undefined);
+    const { io, out } = captureIo();
+
+    const code = await envCommand(
+      { service: leaseSession.service, file: target, json: false },
+      io,
+      {
+        store: storeFor(leaseSession),
+        now: () => NOW_MS,
+        writeFile: write,
+        chmod,
+      },
+    );
+
+    expect(code).toBe(0);
+    expect(write).not.toHaveBeenCalled();
+    expect(chmod).toHaveBeenCalled();
+    expect((await stat(target)).mtimeMs).toBe(before);
+    expect(out.join('\n')).toContain('unchanged');
+  });
+
+  it('keeps the permission check active and suppresses the note when quiet', async () => {
+    const target = join(dir, '.env');
+    const leaseSession = session();
+    await writeFile(target, mergeEnv('', envEntriesFor(leaseSession)), { mode: 0o600 });
+    const chmod = vi.fn(async () => undefined);
+    const { io, out } = captureIo();
+
+    const code = await envCommand(
+      { service: leaseSession.service, file: target, json: false, quiet: true },
+      io,
+      {
+        store: storeFor(leaseSession),
+        now: () => NOW_MS,
+        chmod,
+      },
+    );
+
+    expect(code).toBe(0);
+    expect(chmod).toHaveBeenCalled();
+    expect(out).toEqual([]);
+  });
+});
+
+
+describe('env backups', () => {
+  let dir: string;
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'keylease-env-backup-'));
+  });
+
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  function storeFor(leaseSession: LeaseSession = session()) {
+    return memoryStore({ [leaseSession.service]: [leaseSession] });
+  }
+
+  it('backs up an existing .env before rewriting it', async () => {
+    const target = join(dir, '.env');
+    const original = 'EXISTING=value\nKEYLEASE_SERVICE=old\n';
+    await writeFile(target, original, { mode: 0o600 });
+    const { io, out } = captureIo();
+
+    const code = await envCommand(
+      { service: 'weather-api', file: target, json: false },
+      io,
+      { store: storeFor(), now: () => NOW_MS },
+    );
+
+    const backup = `${target}${ENV_BACKUP_SUFFIX}`;
+    expect(code).toBe(0);
+    expect(await readFile(backup, 'utf8')).toBe(original);
+    const written = await readFile(target, 'utf8');
+    expect(written).toContain('EXISTING=value');
+    expect(written).toContain('KEYLEASE_SERVICE=weather-api');
+    expect(written).not.toBe(original);
+    expect(out.join('\n')).toContain(backup);
+    if (process.platform !== 'win32') {
+      expect((await stat(backup)).mode & 0o777).toBe(0o600);
+    }
+  });
+
+  it('tightens the backup permissions to 0600 even when the original was wider', async () => {
+    const target = join(dir, '.env');
+    await writeFile(target, 'EXISTING=value\n', { mode: 0o644 });
+    if (process.platform !== 'win32') {
+      const { chmod } = await import('node:fs/promises');
+      await chmod(target, 0o644);
+    }
+    const { io } = captureIo();
+
+    expect(
+      await envCommand(
+        { service: 'weather-api', file: target, json: false },
+        io,
+        { store: storeFor(), now: () => NOW_MS },
+      ),
+    ).toBe(0);
+
+    if (process.platform !== 'win32') {
+      const backup = `${target}${ENV_BACKUP_SUFFIX}`;
+      expect((await stat(backup)).mode & 0o777).toBe(0o600);
+      expect((await stat(target)).mode & 0o777).toBe(0o600);
+    }
+  });
+
+  it('does not create a backup when the target file is missing', async () => {
+    const target = join(dir, 'new.env');
+    const { io, out } = captureIo();
+
+    const code = await envCommand(
+      { service: 'weather-api', file: target, json: false },
+      io,
+      { store: storeFor(), now: () => NOW_MS },
+    );
+
+    expect(code).toBe(0);
+    expect(await readFile(target, 'utf8')).toContain('KEYLEASE_SERVICE=weather-api');
+    await expect(readFile(`${target}${ENV_BACKUP_SUFFIX}`, 'utf8')).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+    expect(out.join('\n')).not.toContain(ENV_BACKUP_SUFFIX);
+  });
+
+  it('does not create a backup when an existing file is empty', async () => {
+    const target = join(dir, '.env');
+    await writeFile(target, '', { mode: 0o600 });
+    const { io, out } = captureIo();
+
+    const code = await envCommand(
+      { service: 'weather-api', file: target, json: false },
+      io,
+      { store: storeFor(), now: () => NOW_MS },
+    );
+
+    expect(code).toBe(0);
+    expect(await readFile(target, 'utf8')).toContain('KEYLEASE_SERVICE=weather-api');
+    await expect(readFile(`${target}${ENV_BACKUP_SUFFIX}`, 'utf8')).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+    expect(out.join('\n')).not.toContain(ENV_BACKUP_SUFFIX);
+  });
+
+  it('does not create a backup when the content is unchanged', async () => {
+    const target = join(dir, '.env');
+    const existing = mergeEnv('EXISTING=value\n', envEntriesFor(session()));
+    await writeFile(target, existing, { mode: 0o600 });
+    const write = vi.fn(async (path: string, contents: string) => {
+      await writeFile(path, contents, { mode: 0o600 });
+    });
+    const { io } = captureIo();
+
+    const code = await envCommand(
+      { service: 'weather-api', file: target, json: false },
+      io,
+      { store: storeFor(), now: () => NOW_MS, writeFile: write },
+    );
+
+    expect(code).toBe(0);
+    expect(write).not.toHaveBeenCalled();
+    await expect(readFile(`${target}${ENV_BACKUP_SUFFIX}`, 'utf8')).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+  });
+
+  it('overwrites the previous backup on a later rewrite', async () => {
+    const target = join(dir, '.env');
+    const original = 'EXISTING=value\n';
+    await writeFile(target, original, { mode: 0o600 });
+    const first = captureIo();
+    await envCommand(
+      { service: 'weather-api', file: target, json: false },
+      first.io,
+      { store: storeFor(), now: () => NOW_MS },
+    );
+    const firstWritten = await readFile(target, 'utf8');
+
+    const second = captureIo();
+    await envCommand(
+      { service: 'weather-api', file: target, json: true },
+      second.io,
+      { store: storeFor(session({ leaseId: 'lease-newer' })), now: () => NOW_MS },
+    );
+
+    expect(await readFile(`${target}${ENV_BACKUP_SUFFIX}`, 'utf8')).toBe(firstWritten);
+    expect(JSON.parse(second.out.join('\n'))).toMatchObject({
+      backup: `${target}${ENV_BACKUP_SUFFIX}`,
+      changed: true,
+    });
+  });
+
+  it('writes the backup before the rewritten target file', async () => {
+    const target = join(dir, '.env');
+    await writeFile(target, 'EXISTING=value\n', { mode: 0o600 });
+    const events: string[] = [];
+    const { io } = captureIo();
+
+    await envCommand(
+      { service: 'weather-api', file: target, json: false },
+      io,
+      {
+        store: storeFor(),
+        now: () => NOW_MS,
+        writeFile: async (path, contents) => {
+          events.push(`write:${path}`);
+          await writeFile(path, contents, { mode: 0o600 });
+        },
+        chmod: async (path) => {
+          events.push(`chmod:${path}`);
+        },
+      },
+    );
+
+    const backup = `${target}${ENV_BACKUP_SUFFIX}`;
+    expect(events.indexOf(`write:${backup}`)).toBeGreaterThanOrEqual(0);
+    expect(events.indexOf(`write:${backup}`)).toBeLessThan(events.indexOf(`write:${target}`));
+    expect(events).toContain(`chmod:${backup}`);
+  });
+
+  it('backups and JSON report a --export rewrite', async () => {
+    const target = join(dir, '.env');
+    const original = 'OTHER=keep\nKEYLEASE_SERVICE=old\n';
+    await writeFile(target, original, { mode: 0o600 });
+    const { io, out } = captureIo();
+
+    const code = await envCommand(
+      { service: 'weather-api', file: target, json: true, export: true },
+      io,
+      { store: storeFor(), now: () => NOW_MS },
+    );
+
+    expect(code).toBe(0);
+    expect(await readFile(`${target}${ENV_BACKUP_SUFFIX}`, 'utf8')).toBe(original);
+    expect(await readFile(target, 'utf8')).toContain('export KEYLEASE_SERVICE=weather-api');
+    expect(JSON.parse(out.join('\n'))).toMatchObject({
+      file: target,
+      changed: true,
+      backup: `${target}${ENV_BACKUP_SUFFIX}`,
+    });
+  });
+
+  it('backs up before --unset rewrites an existing file', async () => {
+    const target = join(dir, '.env');
+    const original = 'KEEP=1\nKEYLEASE_SERVICE=weather-api\nKEYLEASE_SESSION_TOKEN=kls1.old\n';
+    await writeFile(target, original, { mode: 0o600 });
+    const { io, out } = captureIo();
+
+    const code = await envCommand(
+      { service: '', file: target, json: false, unset: true },
+      io,
+    );
+
+    expect(code).toBe(0);
+    expect(await readFile(`${target}${ENV_BACKUP_SUFFIX}`, 'utf8')).toBe(original);
+    expect(await readFile(target, 'utf8')).toBe('KEEP=1\n');
+    expect(out.join('\n')).toContain(`${target}${ENV_BACKUP_SUFFIX}`);
+  });
+
+  it('does not fail the rewrite when chmod on the backup is unsupported', async () => {
+    const target = join(dir, '.env');
+    await writeFile(target, 'EXISTING=value\n', { mode: 0o600 });
+    const { io } = captureIo();
+
+    const code = await envCommand(
+      { service: 'weather-api', file: target, json: false },
+      io,
+      {
+        store: storeFor(),
+        now: () => NOW_MS,
+        chmod: async () => {
+          throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
+        },
+      },
+    );
+
+    expect(code).toBe(0);
+    expect(await readFile(`${target}${ENV_BACKUP_SUFFIX}`, 'utf8')).toBe('EXISTING=value\n');
+    expect(await readFile(target, 'utf8')).toContain('KEYLEASE_SERVICE=weather-api');
+  });
+});
+
+describe('mergeEnv with export', () => {
+  it('prefixes new assignments with export', () => {
+    expect(mergeEnv('', { A: '1', B: 'two words' }, { export: true })).toBe(
+      'export A=1\nexport B="two words"\n',
+    );
+  });
+
+  it('rewrites existing bare assignments with export and keeps comments', () => {
+    const existing = ['OTHER=keep', 'A=old # note', ''].join('\n');
+    expect(mergeEnv(existing, { A: 'new' }, { export: true })).toBe(
+      'OTHER=keep\nexport A=new # note\n',
+    );
+  });
+
+  it('collapses mixed prefixes into one exported assignment', () => {
+    const existing = ['export A=old', 'A=duplicate', ''].join('\n');
+    expect(mergeEnv(existing, { A: 'new' }, { export: true })).toBe('export A=new\n');
+  });
+
+  it('keeps existing export prefixes when --export is absent', () => {
+    const existing = ['export A=old', 'B=old', ''].join('\n');
+    expect(mergeEnv(existing, { A: 'new', B: 'new' })).toBe('export A=new\nB=new\n');
+  });
+});
+
+describe('envCommand with export', () => {
+  let dir: string;
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'keylease-env-export-'));
+  });
+
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('writes export lines and merges them into an existing file', async () => {
+    const target = join(dir, '.env');
+    await writeFile(target, 'OTHER=keep\nKEYLEASE_SERVICE=old\n', { mode: 0o600 });
+    const leaseSession = session();
+    const { io } = captureIo();
+
+    const code = await envCommand(
+      { service: leaseSession.service, file: target, json: false, export: true },
+      io,
+      { store: memoryStore({ [leaseSession.service]: [leaseSession] }), now: () => NOW_MS },
+    );
+
+    expect(code).toBe(0);
+    const text = await readFile(target, 'utf8');
+    expect(text).toContain('OTHER=keep\n');
+    expect(text).toContain(`export KEYLEASE_SERVICE=${leaseSession.service}\n`);
+    expect(text).toContain(`export KEYLEASE_LEASE_ID=${leaseSession.leaseId}\n`);
+    expect(text).toContain(`export KEYLEASE_SESSION_TOKEN=${leaseSession.token}\n`);
+    expect(text).not.toContain('\nKEYLEASE_SERVICE=');
+    for (const key of ENV_MANAGED_KEYS) {
+      expect(text).toContain(`export ${key}=`);
+    }
+  });
+
+  it('stays compatible with --unset after writing export lines', async () => {
+    const target = join(dir, '.env');
+    const leaseSession = session();
+    const store = memoryStore({ [leaseSession.service]: [leaseSession] });
+    const { io } = captureIo();
+
+    expect(
+      await envCommand(
+        { service: leaseSession.service, file: target, json: false, export: true },
+        io,
+        { store, now: () => NOW_MS },
+      ),
+    ).toBe(0);
+    expect(await readFile(target, 'utf8')).toContain('export KEYLEASE_SESSION_TOKEN=');
+
+    expect(
+      await envCommand(
+        { service: '', file: target, json: false, unset: true, export: true },
+        io,
+      ),
+    ).toBe(0);
+    expect(await readFile(target, 'utf8')).not.toContain('KEYLEASE_');
+  });
+
+  it('keeps JSON output unchanged when exporting', async () => {
+    const target = join(dir, '.env');
+    const leaseSession = session();
+    const { io, out } = captureIo();
+
+    expect(
+      await envCommand(
+        { service: leaseSession.service, file: target, json: true, export: true },
+        io,
+        {
+          store: memoryStore({ [leaseSession.service]: [leaseSession] }),
+          now: () => NOW_MS,
+        },
+      ),
+    ).toBe(0);
+    expect(JSON.parse(out.join('\n'))).toMatchObject({ file: target, changed: true });
   });
 });

@@ -7,7 +7,7 @@ RUN corepack enable && corepack prepare pnpm@12.3.4 --activate
 WORKDIR /app
 
 FROM base AS install
-COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
 COPY packages ./packages
 RUN pnpm install --frozen-lockfile
 
@@ -24,4 +24,4 @@ USER keylease
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD ["node", "-e", "fetch('http://127.0.0.1:'+(process.env.PORT||8080)+'/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
-CMD ["node", "packages/proxy/dist/index.js"]
+CMD ["node", "dist/index.js"]
